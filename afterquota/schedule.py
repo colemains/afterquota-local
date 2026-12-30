@@ -1,0 +1,105 @@
+import re
+from datetime import UTC, date, datetime, time, timedelta
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from urllib.parse import urlsplit
+
+
+def string(value, limit, label, optional=False):
+    if not isinstance(value, str) or len(value) > limit or "\0" in value:
+        raise ValueError(f"{label} must be text up to {limit:,} characters.")
+    value = value.strip()
+    if not value and not optional:
+        raise ValueError(f"{label} is required.")
+    value.encode()
+    return value
+
+
+def zone(name):
+    if name == "UTC":
+        return UTC
+    if not re.fullmatch(r"[a-zA-Z0-9_+/-]{1,80}", name):
+        raise ValueError("Use an IANA time zone.")
+    try:
+        return ZoneInfo(name)
+    except (ValueError, ZoneInfoNotFoundError):
+        raise ValueError("Unknown time zone. Select UTC or install tzdata.") from None
+
+
+def model_name(value):
+    v = string(value, 120, "Model")
+    if ("cloud" in v or ".." in v or not re.fullmatch(
+            r"[a-z0-9][a-z0-9_.-]*(?:/[a-z0-9][a-z0-9_.-]*)?(?::[a-z0-9][a-z0-9_.-]*)?", v)):
+        raise ValueError("Use an installed local model such as qwen3:4b.")
+    return v if ":" in v else v + ":latest"
+
+
+def check_url(value):
+    u = urlsplit(value)
+    if (not value.isascii() or re.search(r"[\s\\\x00-\x1f\x7f]", value)
+            or u.scheme != "https" or u.port not in (None, 443) or u.fragment
+            or u.username is not None or not u.hostname
+            or not re.fullmatch(r"[a-z0-9.-]+\.[a-z0-9-]+", u.hostname)):
+        raise ValueError("Use a public HTTPS feed on port 443 without credentials or fragments.")
+    return u
+
+
+def normalize(raw):
+    if not isinstance(raw, dict):
+        raise ValueError("Expected a task specification.")
+    kind, mode = raw.get("kind"), raw.get("mode")
+    if kind not in ("search", "reminder", "feed", "ollama") or mode not in ("daily", "weekly", "once", "interval"):
+        raise ValueError("Choose a valid action and frequency.")
+    spec = dict(kind=kind, mode=mode, title=string(raw.get("title"), 120, "Name"),
+                prompt=string(raw.get("prompt", ""), 8000, "Task text", kind == "feed"),
+                tz=string(raw.get("tz", "UTC"), 80, "Time zone"))
+    zone(spec["tz"])
+    if mode == "interval":
+        minutes = raw.get("minutes")
+        if type(minutes) is not int or not 1 <= minutes <= 525600:
+            raise ValueError("Choose a whole interval from 1 to 525,600 minutes.")
+        spec["minutes"] = minutes
+    else:
+        clock = string(raw.get("time"), 5, "Time")
+        if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", clock):
+            raise ValueError("Enter a time as HH:MM.")
+        spec["time"] = clock
+        if mode == "weekly":
+            days = raw.get("days")
+            if not isinstance(days, list) or not days or any(type(d) is not int or not 0 <= d <= 6 for d in days):
+                raise ValueError("Choose at least one weekday.")
+            spec["days"] = sorted(set(days))
+        if mode == "once":
+            spec["date"] = date.fromisoformat(string(raw.get("date"), 10, "Date")).isoformat()
+    if kind in ("feed", "ollama"):
+        link = string(raw.get("url", ""), 2048, "Feed URL", kind != "feed")
+        if link:
+            check_url(link)
+            spec["url"] = link
+    if kind == "ollama":
+        spec.update(model=model_name(raw.get("model")), memory=raw.get("memory") is True)
+    return spec
+
+
+def next_due(spec, after, anchor=None):
+    """Next UTC second, strictly after the supplied instant. Run once per local wall time."""
+    if spec["mode"] == "interval":
+        step = spec["minutes"] * 60
+        base = after if anchor is None else anchor
+        return int(base + ((after - base) // step + 1) * step)
+    tz = zone(spec["tz"])
+    today = datetime.fromtimestamp(after, tz).date()
+    clock = time.fromisoformat(spec["time"])
+    days = ([date.fromisoformat(spec["date"])] if spec["mode"] == "once"
+            else [today + timedelta(days=n) for n in range(15)])
+    for day in days:
+        if day < today or ("days" in spec and day.weekday() not in spec["days"]):
+            continue
+        wall = datetime.combine(day, clock)
+        while wall.date() == day:
+            moment = wall.replace(tzinfo=tz, fold=0).astimezone(UTC)
+            if moment.astimezone(tz).replace(tzinfo=None) == wall:
+                if moment.timestamp() > after:
+                    return int(moment.timestamp())
+                break
+            wall += timedelta(minutes=1)  # DST gap
+    return None

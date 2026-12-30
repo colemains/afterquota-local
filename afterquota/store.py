@@ -1,0 +1,219 @@
+"""SQLite persistence. Claiming a run and advancing its timer are atomic."""
+import hashlib
+import json
+import re
+import sqlite3
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+from .schedule import next_due, normalize, string
+from .transfer import document
+
+SCHEMA = """
+PRAGMA journal_mode=WAL;
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY AUTOINCREMENT,spec TEXT NOT NULL,due INTEGER,state TEXT);
+CREATE INDEX IF NOT EXISTS due_jobs ON jobs(due);
+CREATE TABLE IF NOT EXISTS runs(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,job INTEGER REFERENCES jobs(id) ON DELETE CASCADE,
+ title TEXT,kind TEXT,cause TEXT,scheduled INTEGER,started INTEGER,ended INTEGER,status TEXT,result TEXT DEFAULT '');
+CREATE UNIQUE INDEX IF NOT EXISTS one_run ON runs(job) WHERE status='running';
+CREATE INDEX IF NOT EXISTS history ON runs(job,id DESC);
+CREATE TABLE IF NOT EXISTS seen(job INTEGER REFERENCES jobs(id) ON DELETE CASCADE,item TEXT,PRIMARY KEY(job,item));
+CREATE TABLE IF NOT EXISTS docs(id INTEGER PRIMARY KEY AUTOINCREMENT,fingerprint TEXT UNIQUE,title TEXT,body TEXT,origin TEXT);
+CREATE VIRTUAL TABLE IF NOT EXISTS passages USING fts5(
+ title,passage,doc UNINDEXED,part UNINDEXED,tokenize='unicode61 remove_diacritics 2');
+"""
+
+
+def canonical(obj):
+    return json.dumps(obj, sort_keys=True, ensure_ascii=False)
+
+
+class Store:
+    def __init__(self, home):
+        self.home = Path(home)
+        self.home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.path = self.home / "local.sqlite3"
+        with self.db() as db:
+            db.executescript(SCHEMA)
+
+    @contextmanager
+    def db(self, write=False):
+        db = sqlite3.connect(self.path, timeout=10)
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute("PRAGMA foreign_keys=ON")
+            if write:
+                db.execute("BEGIN IMMEDIATE")
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    def profile(self, db=None):
+        if db is None:
+            with self.db() as conn:
+                return self.profile(conn)
+        row = db.execute("SELECT value FROM settings WHERE key='profile'").fetchone()
+        return row[0] if row else ""
+
+    def set_profile(self, text):
+        with self.db(True) as db:
+            db.execute("INSERT OR REPLACE INTO settings VALUES('profile',?)",(string(text,4000,"Instructions",True),))
+
+    def restore(self, batch, apply_profile=False):
+        added = jobs = 0
+        with self.db(True) as db:
+            for raw in batch.get("documents", []):
+                d = document(raw["title"], raw["body"], raw["origin"])
+                fingerprint = hashlib.sha256(canonical(d).encode()).hexdigest()
+                row = db.execute("INSERT OR IGNORE INTO docs(fingerprint,title,body,origin) VALUES(?,?,?,?)",
+                                 (fingerprint,d["title"],d["body"],d["origin"]))
+                if row.rowcount:
+                    added += 1
+                    db.executemany("INSERT INTO passages(title,passage,doc,part) VALUES(?,?,?,?)",
+                                   ((d["title"],d["body"][i:i+1050],row.lastrowid,i//900+1)
+                                    for i in range(0,len(d["body"]),900)))
+            for raw in batch.get("tasks", []):
+                spec = canonical(normalize(raw))
+                if not db.execute("SELECT 1 FROM jobs WHERE spec=?", (spec,)).fetchone():
+                    db.execute("INSERT INTO jobs(spec,state) VALUES(?,'paused')", (spec,))
+                    jobs += 1
+            if apply_profile and batch.get("profile"):
+                db.execute("INSERT OR REPLACE INTO settings VALUES('profile',?)",(string(batch["profile"],4000,"Profile"),))
+        return {"documents":added,"tasks":jobs}
+
+    def docs(self, query=""):
+        with self.db() as db:
+            return [dict(r) for r in db.execute(
+                "SELECT id,title,origin,length(body) size FROM docs WHERE instr(lower(title),lower(?)) ORDER BY id DESC LIMIT 200",
+                (query,))]
+
+    def read_doc(self, doc):
+        with self.db() as db:
+            r = db.execute("SELECT title,origin,body FROM docs WHERE id=?", (doc,)).fetchone()
+            if not r:
+                raise ValueError("Document not found.")
+            return dict(r)
+
+    def delete_doc(self, doc):
+        with self.db(True) as db:
+            db.execute("DELETE FROM passages WHERE doc=?", (doc,))
+            db.execute("DELETE FROM docs WHERE id=?", (doc,))
+
+    def search(self, query, limit=5):
+        tokens = re.findall(r"[^\W_]+",string(query,8000,"Search").lower())
+        skip = set("what where when how has have did does can my about is of and or in the for to a an are on please me do i this that".split())
+        words = list(dict.fromkeys(t for t in tokens if t not in skip and len(t)<=100))[:24]
+        if not words:
+            return []
+        expression = " OR ".join('"'+token+'"' for token in words)
+        with self.db() as db:
+            return [dict(r) for r in db.execute(
+                """SELECT p.doc,p.part,p.title,p.passage,d.origin FROM passages p JOIN docs d ON p.doc=d.id
+                   WHERE passages MATCH ? ORDER BY bm25(passages,1.8,1) LIMIT ?""",(expression,limit))]
+
+    def save(self, raw, enabled=True, job=None, now=None):
+        spec = normalize(raw)
+        now = int(time.time()) if now is None else now
+        due = next_due(spec,now) if enabled else None
+        if enabled and due is None:
+            raise ValueError("Choose a future time.")
+        values = (canonical(spec),due,"active" if enabled else "paused")
+        with self.db(True) as db:
+            if job is None:
+                return db.execute("INSERT INTO jobs(spec,due,state) VALUES(?,?,?)",values).lastrowid
+            old = self.idle(db,job)
+            db.execute("UPDATE jobs SET spec=?,due=?,state=? WHERE id=?",(*values,job))
+            if old["spec"] != values[0]:
+                db.execute("DELETE FROM seen WHERE job=?",(job,))
+            return job
+
+    @staticmethod
+    def idle(db, job):
+        row = db.execute("SELECT * FROM jobs WHERE id=?",(job,)).fetchone()
+        if row is None:
+            raise ValueError("Task not found.")
+        if db.execute("SELECT 1 FROM runs WHERE job=? AND status='running'",(job,)).fetchone():
+            raise ValueError("Task is running. Wait for it to finish.")
+        return row
+
+    def action(self, job, action):
+        with self.db(True) as db:
+            row = self.idle(db,job)
+            if action == "delete":
+                db.execute("DELETE FROM jobs WHERE id=?", (job,))
+            elif action == "pause":
+                db.execute("UPDATE jobs SET state='paused',due=NULL WHERE id=?",(job,))
+            elif action == "resume":
+                due = next_due(json.loads(row["spec"]),int(time.time()))
+                if due is None:
+                    raise ValueError("Choose a future date before resuming.")
+                db.execute("UPDATE jobs SET state='active',due=? WHERE id=?",(due,job))
+            else:
+                raise ValueError("Unknown task action.")
+
+    def snapshot(self):
+        with self.db() as db:
+            db.execute("BEGIN")
+            jobs = []
+            for r in db.execute("""SELECT j.*,r.status last,r.ended,r.id last_id FROM jobs j
+                LEFT JOIN runs r ON r.id=(SELECT id FROM runs WHERE job=j.id ORDER BY id DESC LIMIT 1)
+                ORDER BY j.due IS NULL,j.due,j.id"""):
+                jobs.append(dict(dict(r),spec=json.loads(r["spec"])))
+            runs = [dict(r) for r in db.execute("""SELECT id,job,title,kind,status,cause,scheduled,started,ended,
+                        substr(result,1,165) preview FROM runs ORDER BY id DESC LIMIT 100""")]
+            return dict(jobs=jobs,runs=runs,profile=self.profile(db),
+                        documents=db.execute("SELECT count(*) FROM docs").fetchone()[0],
+                        completed=db.execute("SELECT count(*) FROM runs WHERE status='ok'").fetchone()[0])
+
+    def run(self, rid):
+        with self.db() as db:
+            row = db.execute("SELECT * FROM runs WHERE id=?",(rid,)).fetchone()
+            if not row:
+                raise ValueError("Run not found or expired.")
+            return dict(row)
+
+    def recover(self):
+        with self.db(True) as db:
+            db.execute("UPDATE runs SET status='interrupted',ended=?,result='Interrupted. Run again manually.' WHERE status='running'",
+                       (int(time.time()),))
+
+    def claim(self, job=None, now=None, skip_model=False):
+        now = int(time.time()) if now is None else now
+        with self.db(True) as db:
+            if job is None:
+                rows = db.execute("""SELECT * FROM jobs j WHERE due<=? AND state='active' AND
+                     NOT EXISTS (SELECT 1 FROM runs WHERE job=j.id AND status='running') ORDER BY due,id""",(now,))
+                row = next((r for r in rows if not skip_model or json.loads(r["spec"])["kind"]!="ollama"),None)
+                if row is None:
+                    return None
+                spec = json.loads(row["spec"])
+                due = next_due(spec,now,row["due"])
+                db.execute("UPDATE jobs SET due=?,state=? WHERE id=?",(due,"active" if due else "finished",row["id"]))
+                cause, scheduled = "timer", row["due"]
+            else:
+                row = self.idle(db,job)
+                spec = json.loads(row["spec"])
+                cause, scheduled = "manual", now
+            rid = db.execute("""INSERT INTO runs(job,title,kind,cause,scheduled,started,status)
+                VALUES(?,?,?,?,?,?,'running')""",(row["id"],spec["title"],spec["kind"],cause,scheduled,now)).lastrowid
+            return rid,row["id"],spec
+
+    def known(self, job):
+        with self.db() as db:
+            return {r[0] for r in db.execute("SELECT item FROM seen WHERE job=?",(job,))}
+
+    def finish(self, rid, job, status, result, seen=()):
+        with self.db(True) as db:
+            db.execute("UPDATE runs SET status=?,result=?,ended=? WHERE id=? AND job=? AND status='running'",
+                       (status,result[:60000],int(time.time()),rid,job))
+            db.executemany("INSERT OR IGNORE INTO seen VALUES(?,?)",((job,item) for item in seen))
+            db.execute("DELETE FROM seen WHERE job=? AND rowid NOT IN (SELECT rowid FROM seen WHERE job=? ORDER BY rowid DESC LIMIT 2000)",(job,job))
+            db.execute("DELETE FROM runs WHERE job=? AND id NOT IN (SELECT id FROM runs WHERE job=? ORDER BY id DESC LIMIT 100)",(job,job))
+
+    def clear_runs(self):
+        with self.db(True) as db:
+            db.execute("DELETE FROM runs WHERE status!='running'")
