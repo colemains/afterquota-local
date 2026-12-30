@@ -7,6 +7,7 @@ const names={reminder:'Reminder',search:'Memory search',feed:'Feed watch',ollama
 const statuses={active:'Active',paused:'Paused',finished:'Finished',ok:'Done',quiet:'No changes',error:'Error',running:'Running',interrupted:'Interrupted'};
 const days=['Mon','Tue','Wed','Thu','Fri','Sat','Sun'];
 let state,tab='schedule',editing=null,preview=null,models=[],turns=[],timer,lastRuns,requestId=0;
+let jobPage=0,chatPage=0,scope='all',collection,renameId,chatRequest=0,savedTurns=[];
 let seen=Number(sessionStorage.getItem('seen')||0);
 function el(tag,cls='',text=''){
   const n=document.createElement(tag);n.className=cls;n.textContent=text;return n;
@@ -43,7 +44,7 @@ function download(data,name){
 function stamp(sec){return sec?new Date(sec*1000).toLocaleString([],{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}):'—';}
 function cadence(s){
   if(s.mode==='interval')return 'Every '+(s.minutes%60===0?s.minutes/60+' hr':s.minutes+' min');
-  return (s.mode==='daily'?'Daily':s.mode==='weekly'?s.days.map(d=>days[d]).join(', '):s.date)+' · '+s.time+' '+s.tz;
+  return (s.mode==='daily'?'Daily':s.mode==='monthly'?(s.day===31?'Last day of month':'Monthly · day '+s.day):s.mode==='weekly'?s.days.map(d=>days[d]).join(', '):s.date)+' · '+s.time+' '+s.tz;
 }
 function empty(title,text){return box('empty',el('b','',title),el('p','',text));}
 function pill(s){return el('span','pill '+s,statuses[s]);}
@@ -60,6 +61,7 @@ function go(next){
   if(tab==='memory'||tab==='models')loadDocs(tab==='models').catch(e=>toast(e.message,true));
   if(tab==='models'||tab==='chat')loadModels();
   if(tab==='inbox'&&state)renderRuns();
+  if(tab==='folders')refreshChats();
   window.scrollTo(0,0);
 }
 for(const b of all('[data-tab],[data-go]'))b.onclick=()=>go(b.dataset.tab||b.dataset.go);
@@ -70,12 +72,18 @@ function renderJobs(){
   $('running').textContent=jobs.filter(j=>j.last==='running').length;
   $('nextTitle').textContent=next?next.spec.title:'No active timers';
   $('nextTime').textContent=next?(next.due<=state.now?'Due now':stamp(next.due)+' · '+localZone):'Create or resume a task to begin.';
-  $('queueInfo').textContent='No subscription cap · '+state.workers+' workers · Next run times in '+localZone+'. Keep the scheduler running.';
+  const waiting=jobs.filter(j=>j.due&&j.due<=state.now&&j.last!=='running').length;
+  $('waiting').textContent=waiting?waiting+' due now':'';
+  $('queueInfo').textContent='No limit on enabled schedules. Up to '+state.workers+' tasks run together. Extra tasks wait in the queue. Times shown in '+localZone+'.';
   const query=$('find').value.trim().toLowerCase(),filter=$('filter').value.toLowerCase();
   const list=$('jobs');list.replaceChildren();
-  for(const j of jobs){
+  const matching=jobs.filter(j=>(!filter||filter===j.state||(filter==='error'&&j.last==='error'))&&j.spec.title.toLowerCase().includes(query));
+  jobPage=Math.min(jobPage,Math.max(0,Math.ceil(matching.length/50)-1));
+  $('taskPages').hidden=matching.length<=50;
+  $('jobPage').textContent=(jobPage+1)+' / '+Math.ceil(matching.length/50);
+  $('prevJobs').disabled=jobPage===0;$('nextJobs').disabled=(jobPage+1)*50>=matching.length;
+  for(const j of matching.slice(jobPage*50,jobPage*50+50)){
     const s=j.spec;
-    if((filter&&filter!==j.state&&!(filter==='error'&&j.last==='error'))||!s.title.toLowerCase().includes(query))continue;
     const main=box('grow',el('strong','',s.title),el('div','sub',names[s.kind]+' · '+cadence(s)));
     main.append(el('div','sub',j.due?'Next · '+stamp(j.due):'No upcoming run'));
     const ops=box('tools');
@@ -85,7 +93,8 @@ function renderJobs(){
     add('Run now',()=>act(j,'run'));
     if(j.state!=='finished')add(j.state==='active'?'Pause':'Resume',()=>act(j,j.state==='active'?'pause':'resume'));
     add('Edit',()=>edit(j));
-    if(j.last_id)add('Result',()=>readRun(j.last_id));
+    add('Duplicate',()=>edit(null,{...s,title:(s.title+' · copy').slice(0,120)}));
+    if(j.last_id)add('History',()=>historyFor(j.id));
     add('Delete',()=>act(j,'delete'),'danger');
     const status=['error','running','interrupted'].includes(j.last)?j.last:j.state;
     list.append(box('item task',main,pill(status),ops));
@@ -98,6 +107,15 @@ async function act(j,action){
   await api('action',{id:j.id,action});
   if(action==='run')toast('Started. Results appear in Inbox.');
   await refresh(true);
+}
+async function historyFor(id){
+  const runs=await api('history',{id}),host=$('jobHistory');host.replaceChildren();
+  for(const r of runs){
+    const b=button('',()=>readRun(r.id),'item');
+    b.append(box('grow',el('strong','',r.title),el('div','sub',stamp(r.started)+' · '+r.cause),el('div','sub summary',r.preview)),pill(r.status));host.append(b);
+  }
+  if(!runs.length)host.append(empty('No history','Results have been cleared.'));
+  $('history').showModal();
 }
 async function readRun(id){
   const r=await api('result',{id});
@@ -117,7 +135,9 @@ function renderRuns(){
   if(!list.children.length)list.append(empty('No runs here yet','Results appear after a scheduled or manual run.'));
   if(tab==='inbox'){seen=state.runs[0]?.id||0;sessionStorage.setItem('seen',seen);$('count').textContent='';}
 }
-$('filter').onchange=$('find').oninput=()=>renderJobs();
+$('filter').onchange=$('find').oninput=()=>{jobPage=0;renderJobs();};
+click('prevJobs',()=>{jobPage--;renderJobs();$('find').scrollIntoView();});
+click('nextJobs',()=>{jobPage++;renderJobs();$('find').scrollIntoView();});
 $('runFilter').onchange=()=>renderRuns();
 click('clearRuns',async()=>{if(confirm('Delete all finished results and errors?')){await api('clear');await refresh(true);}});
 function notices(){
@@ -168,7 +188,7 @@ function fields(){
   $('urlLabel').textContent=k==='feed'?'Feed URL':'Optional feed · generate only on new entries';
   $('promptLabel').textContent={reminder:'Reminder text',feed:'Keywords, separated by commas · optional',search:'Search terms',ollama:'Prompt'}[k];
   $('prompt').required=k!=='feed';$('days').hidden=m!=='weekly';
-  for(const [name,on] of [['date',m==='once'],['time',m!=='interval'],['minutes',m==='interval']]){
+  for(const [name,on] of [['day',m==='monthly'],['date',m==='once'],['time',m!=='interval'],['minutes',m==='interval']]){
     $(name+'Group').hidden=!on;$(name).required=on;$(name).disabled=!on;
   }
   $('editHint').textContent=(editing?'Saving recalculates the next run. Changes reset feed tracking. ':'')+
@@ -178,11 +198,11 @@ $('kind').onchange=$('mode').onchange=fields;
 function edit(job=null,preset={}){
   editing=job?.id??null;const s=job?.spec||preset;
   $('editTitle').textContent=job?'Edit task':'New task';
-  for(const [k,v] of Object.entries({title:'',prompt:'',kind:'reminder',mode:'daily',url:'',model:models[0]||'qwen3:4b',minutes:60,time:'09:00',date:''}))$(k).value=s[k]??v;
+  for(const [k,v] of Object.entries({title:'',prompt:'',kind:'reminder',mode:'daily',url:'',model:models[0]||'qwen3:4b',day:1,minutes:60,time:'09:00',date:''}))$(k).value=s[k]??v;
   $('tz').value=s.tz||localZone;if(!$('tz').value)$('tz').value='UTC';
   $('enabled').checked=!job||job.state==='active';$('taskMemory').checked=!!s.memory;
   all('#days input').forEach((b,i)=>b.checked=(s.days||[0,1,2,3,4]).includes(i));
-  fields();$('editor').showModal();
+  fields();$('projected').textContent='';$('editor').showModal();
 }
 click('new',()=>edit());
 const templates={
@@ -191,10 +211,19 @@ const templates={
   ollama:{kind:'ollama',title:'Weekly briefing',memory:true,mode:'weekly',days:[0],prompt:'List unresolved tasks, deadlines and decisions in my project notes. Cite each source.'}
 };
 for(const b of all('[data-template]'))b.onclick=()=>edit(null,templates[b.dataset.template]);
-$('editForm').onsubmit=handle(async()=>{
+function taskSpec(){
   const spec=Object.fromEntries(['title','prompt','kind','mode','time','date','tz','model','url'].map(k=>[k,$(k).value]));
   spec.days=all('#days input:checked').map(b=>Number(b.value));spec.minutes=Number($('minutes').value);spec.memory=$('taskMemory').checked;
-  await api('save',{spec,id:editing,enabled:$('enabled').checked});
+  spec.day=Number($('day').value);return spec;
+}
+$('editForm').oninput=()=>{$('projected').textContent='';};
+click('project',async()=>{
+  const spec=taskSpec(),result=await api('schedule-preview',{spec});
+  if(JSON.stringify(spec)===JSON.stringify(taskSpec()))$('projected').textContent=result.tz+' · '+result.times.map(x=>x.slice(0,16).replace('T',' ')).join(' · ');
+});
+$('editForm').onsubmit=handle(async()=>{
+  await api('save',{spec:taskSpec(),id:editing,enabled:$('enabled').checked});
+  jobPage=0;
   $('editor').close();$('find').value='';$('filter').value='';toast('Task saved.');await refresh(true);
 });
 async function loadDocs(pins=false){
@@ -228,7 +257,7 @@ function say(role,text,sources=[]){
   }
   $('thread').append(bubble);$('thread').scrollTop=$('thread').scrollHeight;
 }
-function clearChat(){turns=[];$('thread').replaceChildren();$('question').value='';}
+function clearChat(){savedTurns=[];$('saveChat').hidden=true;turns=[];$('thread').replaceChildren();$('question').value='';}
 function syncBrain(){$('useMemory').disabled=!$('brain').value;if(!$('brain').value)$('useMemory').checked=true;}
 $('brain').onchange=()=>{clearChat();syncBrain();};
 click('clearChat',clearChat);
@@ -239,6 +268,7 @@ $('askForm').onsubmit=handle(busy('askButton',async()=>{
   try{
     const r=await api(model?'ask':'search',{prompt,model,history:turns.slice(-4),memory:$('useMemory').checked});
     if(turns!==old)return;
+    savedTurns.push({prompt,answer:model?r.text:''});$('saveChat').hidden=false;
     if(!model)say('memory',r.sources.join('\n\n')||'No local matches.');
     else{turns.push({role:'user',content:prompt},{role:'assistant',content:r.text});say('answer',r.text,r.sources);}
   }catch(e){if(turns===old)$('question').value=prompt;throw e;}
@@ -277,7 +307,7 @@ click('preview',busy('preview',async()=>{
   panel.append(box('row',button('Select all',()=>choose(true)),button('Select none',()=>choose(false))));
   for(const key of ['documents','tasks']){
     preview[key].forEach((d,i)=>{
-      const detail=key==='tasks'?names[d.kind]+' · '+cadence(d):d.origin+' · '+d.size.toLocaleString()+' characters';
+      const detail=key==='tasks'?names[d.kind]+' · '+cadence(d):d.origin+' · '+d.size.toLocaleString()+' characters'+(d.folder?' · Folder '+d.folder:'');
       const label=checkbox(d.title+' · '+detail,i);label.querySelector('input').dataset.group=key;
       const inspect=async()=>{
         const text=key==='tasks'?JSON.stringify(d,null,2):(await api('inspect',{key:preview.key,index:i})).body;
@@ -287,13 +317,15 @@ click('preview',busy('preview',async()=>{
     });
   }
   panel.append(list);
+  const labels=checkbox('Restore folder labels for new chats. Confirm them later to use as examples.',1);
+  if(preview.documents.some(d=>d.folder))panel.append(labels);
   const profile=checkbox('Replace saved instructions with the text below',1);
   if(preview.profile)panel.append(profile,el('pre','',preview.profile));
   const save=async()=>{
     const selection=k=>all('#entries input:checked').filter(b=>b.dataset.group===k).map(b=>Number(b.value));
     const documents=selection('documents'),tasks=selection('tasks'),apply=profile.querySelector('input').checked;
     if(!documents.length&&!tasks.length&&!apply)throw new Error('Select at least one item.');
-    const result=await api('restore',{key:preview.key,documents,tasks,profile:apply});
+    const result=await api('restore',{key:preview.key,documents,tasks,profile:apply,folders:labels.querySelector('input').checked});
     if(apply)$('profile').value=preview.profile;
     preview=null;discard();$('file').value='';
     toast('Added '+result.documents+' documents and '+result.tasks+' paused tasks. Duplicates skipped.');
@@ -303,7 +335,7 @@ click('preview',busy('preview',async()=>{
   panel.scrollIntoView({block:'start'});
 }));
 click('export',busy('export',async()=>{
-  const data=await api('export',{documents:$('exDocs').checked,tasks:$('exJobs').checked,profile:$('exProfile').checked});
+  const data=await api('export',{documents:$('exDocs').checked,folders:$('exFolders').checked,tasks:$('exJobs').checked,profile:$('exProfile').checked});
   download(data,'workspace.aqlocal.json');
 }));
 async function init(){
@@ -314,4 +346,103 @@ async function init(){
     if(location.hash==='#inbox')go('inbox');
   }catch(e){$('offline').hidden=false;toast('Cannot connect to scheduler. Reload after startup.',true);}
 }
+
+click('saveChat',()=>{
+  $('chatTitle').value=savedTurns[0].prompt.replace(/\s+/g,' ').slice(0,80);
+  $('saveAnswers').checked=false;$('saveChatDialog').showModal();
+});
+$('saveChatForm').onsubmit=handle(busy('storeChat',async()=>{
+  const body=savedTurns.map(t=>'You · '+t.prompt+($('saveAnswers').checked&&t.answer?'\n\nAssistant · '+t.answer:'')).join('\n\n');
+  const r=await api('save-chat',{title:$('chatTitle').value,body});
+  $('saveChatDialog').close();toast(r.documents?'Saved in Chat folders and Memory.':'This snapshot is already saved.');
+  await refresh(true);
+}));
+function folderEditor(id=null){
+  renameId=id;$('folderName').value=id?collection.folders.find(f=>f.id===id).name:'';
+  $('folderHeading').textContent=id?'Rename folder':'New folder';$('folderDialog').showModal();
+}
+click('newFolder',()=>folderEditor());
+click('renameFolder',()=>folderEditor(scope));
+$('folderForm').onsubmit=handle(async()=>{
+  await api('folder',{id:renameId,name:$('folderName').value});
+  $('folderDialog').close();toast(renameId?'Folder renamed.':'Folder created. Move an example chat into it.');
+  await selectScope(renameId||'all');
+});
+click('removeFolder',async()=>{
+  if(!confirm('Remove this folder? All chats in it will return to Unfiled.'))return;
+  await api('remove-folder',{id:scope});await selectScope('all');
+});
+$('autoFile').onchange=handle(async()=>{
+  try{await api('auto-file',{enabled:$('autoFile').checked});}
+  finally{await loadChats();}
+});
+click('organize',busy('organize',async()=>{
+  const r=await api('organize');
+  $('organizeReport').textContent=r.examples?
+    'Checked '+r.scanned+' chats and filed '+r.filed+'. Review matches under Auto-filed.':
+    'Place a chat in a folder first. Choose a chat with specific terms in its title or messages.';
+  $('organizeReport').hidden=false;
+  if(r.filed)await selectScope('automatic');else await loadChats();
+}));
+async function selectScope(next){
+  scope=next;chatPage=0;$('chatQuery').value='';await loadChats();
+}
+function refreshChats(){loadChats().catch(e=>toast(e.message,true));}
+$('chatQuery').oninput=()=>{chatPage=0;refreshChats();};
+click('prevChats',async()=>{chatPage--;await loadChats();$('scopeTitle').scrollIntoView();});
+click('nextChats',async()=>{chatPage++;await loadChats();$('scopeTitle').scrollIntoView();});
+async function loadChats(){
+  const current=++chatRequest;
+  const data=await api('chats',{scope,page:chatPage,query:$('chatQuery').value});
+  if(current!==chatRequest)return;
+  collection=data;chatPage=data.page;
+  if(typeof scope==='number'&&!data.folders.some(f=>f.id===scope))return selectScope('all');
+  $('autoFile').checked=data.enabled;
+  const examples=data.folders.reduce((n,f)=>n+f.examples,0);
+  $('exampleCount').textContent=examples+' confirmed example'+(examples===1?'':'s');
+  const nav=$('folderList');nav.replaceChildren();
+  function group(id,label,count){
+    const b=button('',()=>selectScope(id),scope===id?'selected':'');
+    b.setAttribute('aria-pressed',String(scope===id));
+    b.append(el('span','grow',label),el('span','sub',count));nav.append(b);
+    if(scope===id)$('scopeTitle').textContent=label;
+  }
+  group('all','All chats',data.total);group('unfiled','Unfiled',data.unfiled);group('automatic','Auto-filed',data.automatic);
+  nav.append(el('div','cap','My folders'));
+  for(const f of data.folders)group(f.id,f.name,f.total);
+  if(!data.folders.length)nav.append(button('＋ Create folder',()=>folderEditor()));
+  $('folderActions').hidden=typeof scope!=='number';
+  $('chatPages').hidden=data.count<=50;
+  $('chatPage').textContent=(data.page+1)+' / '+Math.ceil(data.count/50);
+  $('prevChats').disabled=!data.page;$('nextChats').disabled=(data.page+1)*50>=data.count;
+  const host=$('chatRows');host.replaceChildren();
+  if(!data.total){
+    host.append(empty('Bring in your first chat','Select conversations in Transfer or use Save chat in Ask.'),button('Open Transfer',()=>go('transfer')));
+  }else if(!data.chats.length){
+    host.append(empty('No chats here',typeof scope==='number'?'Choose All chats and move an example into this folder.':'Try a different collection or clear the title search.'));
+  }
+  for(const c of data.chats){
+    const file=async folder=>{await api('move-chat',{id:c.id,folder});await loadChats();};
+    const main=box('grow',el('strong','',c.title));
+    const meta={manual:'Confirmed example',auto:'Auto-filed',held:'Kept unfiled',restored:'Restored'};
+    main.append(el('div','sub',c.origin+' · '+(meta[c.method]||'Unfiled')));
+    if(c.method==='auto'&&c.example)main.append(el('div','match','Similar to “'+c.example+'” · '+Math.round(c.similarity*100)+'% word similarity'));
+    const read=async()=>{const doc=await api('read',{id:c.id});show(doc.title,doc.origin,doc.body);};
+    const item=box('item chatRow',box('row',main,button('Read',read)));
+    const controls=box('row wrap');
+    if(data.folders.length){
+      const dest=el('select');dest.setAttribute('aria-label','Move '+c.title);
+      dest.add(new Option(c.folder?'Keep unfiled':'Move to folder…',''));
+      for(const f of data.folders)dest.add(new Option(f.name,f.id));
+      dest.value=c.folder||'';
+      dest.onchange=handle(async()=>{try{await file(Number(dest.value)||null);}catch(e){await loadChats();throw e;}});
+      controls.append(dest);
+    }
+    if(['auto','restored'].includes(c.method))controls.append(button('Confirm',()=>file(c.folder)),button('Undo',()=>file(null)));
+    if(c.method==='held')controls.append(button('Allow matching',async()=>{await api('reconsider',{id:c.id});await loadChats();}));
+    if(controls.children.length)item.append(controls);
+    host.append(item);
+  }
+}
+$('exDocs').onchange=()=>{$('exFolders').disabled=!$('exDocs').checked;};
 init();

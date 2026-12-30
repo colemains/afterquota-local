@@ -99,3 +99,36 @@ summary{cursor:pointer;color:var(--pine);font-weight:550}
 .notice{background:#fff0d9;color:#76411f;margin-bottom:18px!important}
 @media(max-width:960px){aside{position:static;width:100%;padding:12px 4vw 8px;border-bottom:1px solid var(--rule);border-right:0}.brand{margin:0 0 10px}.foot{position:absolute;right:4vw;top:24px;border:0;padding:0}.foot p,.foot small{display:none}nav{display:flex;overflow:auto;gap:4px}nav button{padding:9px 12px;white-space:nowrap;gap:6px;flex-shrink:0;font-size:13px}main{margin:0;padding:28px 4vw 50px}}
 @media(max-width:710px){.overview{flex-direction:column;padding:20px;gap:16px}.stats{justify-content:space-between;width:100%}.stats b{font-size:34px}.upnext{border:0;border-top:1px solid #ffffff36;width:100%;padding:14px 0 0}.item{gap:10px}.task .grow{flex-basis:65%}.task .tools{width:100%}.cards{grid-template-columns:1fr;gap:9px}.cards button{padding:12px 14px;gap:2px}.panel,dialog{padding:16px}.bar{gap:10px}.row>input[type=search]{width:100%;flex:1}.panel>.row.wrap .grow{min-width:100%}.cap{font-size:10px}.stats{gap:10px}.row>select{flex-shrink:0}.sub{font-size:12px}.tools button{padding:6px 8px}}
+aside{overflow:auto}
+#waiting:not(:empty){color:#83541b;font-size:13px;letter-spacing:0;margin-left:6px}
+#history{width:min(640px,94vw)}
+#history .item{cursor:pointer}
+.folderIntro,.collection{display:flex;align-items:flex-start;gap:28px}
+.folderIntro{align-items:center;border-left:4px solid #63a681}
+.folderIntro .check{margin-bottom:0}
+#exampleCount{margin-top:7px;text-align:center}
+.folderRail{width:clamp(180px,20vw,240px);position:sticky;top:20px;max-height:80vh;overflow:auto}
+.folderRail button{width:100%;display:flex;text-align:left;overflow-wrap:anywhere;background:none;border-color:transparent;padding:10px 12px;font-weight:500}
+.folderRail button:hover{background:#edf2ed}
+.folderRail .selected{background:#e2f1e4;font-weight:700}
+.folderRail .cap{margin:20px 10px 8px}
+.folderBar{margin:0 0 12px}
+#chatQuery{width:min(205px,100%)}
+#scopeTitle{flex:1 1 120px}
+.chatRow{display:block;padding:18px}
+.chatRow>.row+.row{margin-top:12px}
+.chatRow select{max-width:100%;width:clamp(120px,45%,320px);flex-shrink:1}
+.chatRow button,#folderActions button{font-size:13px;min-height:36px;padding:6px 10px}
+.match{font-size:13px;color:#286852;overflow-wrap:anywhere;margin-top:5px}
+#organizeReport{background:#e2f1e4;padding:14px;border-radius:10px;color:var(--pine)}
+@media(max-width:960px){aside{overflow:visible}}
+@media(max-width:800px){
+ .folderIntro,.collection{display:block}
+ .folderIntro>div+div{margin-top:18px}
+ #exampleCount{text-align:left}
+ .folderRail{position:static;width:100%;max-height:200px;display:flex;flex-wrap:wrap;gap:4px;margin-bottom:20px}
+ .folderRail button{flex:0 1 auto;width:auto;border-color:var(--rule);font-size:13px;padding:6px 9px}
+ .folderRail .cap{width:100%;margin:7px 0 2px}
+ .chatRow select{width:100%}
+ #chatQuery{width:100%}
+}
