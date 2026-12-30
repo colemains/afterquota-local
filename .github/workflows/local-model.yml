@@ -1,0 +1,51 @@
+name: Local model acceptance
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/local-model.yml']
+permissions:
+  contents: read
+jobs:
+  ollama:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Start a disposable CPU-only Ollama server
+        run: |
+          docker run -d --name local-model -e OLLAMA_NO_CLOUD=1 \
+            -p 127.0.0.1:11434:11434 ollama/ollama:0.40.26
+          curl --retry 15 --retry-delay 2 --retry-connrefused --fail http://127.0.0.1:11434/api/version
+      - name: Download the open-weight model into the disposable container
+        run: |
+          docker exec local-model ollama pull qwen3:4b > "$RUNNER_TEMP/pull.log" 2>&1 || {
+            tail -c 1000 "$RUNNER_TEMP/pull.log"
+            exit 1
+          }
+          docker exec local-model ollama list
+      - name: Verify a timed memory lookup with real inference
+        run: python scripts/check_ollama.py qwen3:4b
+      - name: Build and query a personal profile from the synthetic package
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from afterquota import transfer, model
+          path = Path("examples/start.aqlocal.json")
+          sample = transfer.parse(path, path.name)
+          name = model.build("qwen3:4b", "atlas-acceptance", sample["profile"], sample["documents"])
+          _, info = model.require_local(name, details=True)
+          assert "spare laptop" in info["system"], "Pinned note missing from built profile"
+          answer = model.answer(name, "What device does the Atlas pilot use? Give the two words in the note. /no_think", sample["profile"])
+          print("Model response:", answer[:300])
+          assert "laptop" in answer.casefold(), "Expected the pinned fact in the generated answer"
+          print("PASS: built and queried a local profile with a pinned reference")
+          PY
+      - name: Remove test server and weights
+        if: always()
+        run: docker rm -f -v local-model || true
