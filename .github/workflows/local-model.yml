@@ -11,17 +11,25 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Start a disposable CPU-only Ollama server
         run: |
           docker run -d --name local-model -e OLLAMA_NO_CLOUD=1 \
-            -p 127.0.0.1:11434:11434 ollama/ollama:0.40.26
-          curl --retry 15 --retry-delay 2 --retry-connrefused --fail http://127.0.0.1:11434/api/version
+            -p 127.0.0.1:11434:11434 ollama/ollama:0.40.26@sha256:668c3d617fb5909328accbb74eb435e2fde5573a6b8227636c6d90fa0abf52b5
+          # Docker may accept a connection before Ollama can serve requests.
+          for attempt in {1..45}; do
+            if curl --silent --fail --max-time 3 http://127.0.0.1:11434/api/version; then
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs --tail 40 local-model
+          exit 1
       - name: Download the open-weight model into the disposable container
         run: |
           docker exec local-model ollama pull qwen3:4b > "$RUNNER_TEMP/pull.log" 2>&1 || {
