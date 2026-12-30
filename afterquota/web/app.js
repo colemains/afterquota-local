@@ -1,0 +1,317 @@
+'use strict';
+const $=id=>document.getElementById(id);
+const all=sel=>[...document.querySelectorAll(sel)];
+const localZone=Intl.DateTimeFormat().resolvedOptions().timeZone;
+const token=document.querySelector('meta[name=token]').content;
+const names={reminder:'Reminder',search:'Memory search',feed:'Feed watch',ollama:'Local AI'};
+const statuses={active:'Active',paused:'Paused',finished:'Finished',ok:'Done',quiet:'No changes',error:'Error',running:'Running',interrupted:'Interrupted'};
+const days=['Mon','Tue','Wed','Thu','Fri','Sat','Sun'];
+let state,tab='schedule',editing=null,preview=null,models=[],turns=[],timer,lastRuns,requestId=0;
+let seen=Number(sessionStorage.getItem('seen')||0);
+function el(tag,cls='',text=''){
+  const n=document.createElement(tag);n.className=cls;n.textContent=text;return n;
+}
+function box(cls,...nodes){const n=el('div',cls);n.append(...nodes);return n;}
+function toast(text,bad=false){
+  clearTimeout(timer);const t=$('toast');
+  (document.querySelector('dialog[open]')||document.body).append(t);
+  t.textContent=text;t.className=bad?'bad':'';t.hidden=false;
+  timer=setTimeout(()=>t.hidden=true,bad?7500:4000);
+}
+function handle(action){return async e=>{
+  e?.preventDefault();try{await action(e);}catch(err){toast(err.message,true);}
+};}
+function click(id,action){$(id).onclick=handle(action);}
+function button(text,fn,cls=''){
+  const b=el('button',cls,text);b.type='button';b.onclick=handle(fn);return b;
+}
+function busy(id,fn){return async()=>{
+  $(id).disabled=true;
+  try{await fn();}finally{$(id).disabled=false;}
+};}
+async function api(path,data={},file=null){
+  const headers={'X-Local-Token':token,'Content-Type':file?'application/octet-stream':'application/json'};
+  if(file){headers['X-File']=encodeURIComponent(file.name);headers['X-Replies']=$('replies').checked?'yes':'no';}
+  const res=await fetch('/api/'+path,{method:'POST',headers,body:file||JSON.stringify(data)});
+  if(!res.ok)throw new Error((await res.json()).error||'Request failed.');
+  return path==='export'?res.blob():res.json();
+}
+function download(data,name){
+  const a=el('a');a.href=URL.createObjectURL(data);a.download=name;document.body.append(a);a.click();a.remove();
+  setTimeout(()=>URL.revokeObjectURL(a.href),5000);
+}
+function stamp(sec){return sec?new Date(sec*1000).toLocaleString([],{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}):'—';}
+function cadence(s){
+  if(s.mode==='interval')return 'Every '+(s.minutes%60===0?s.minutes/60+' hr':s.minutes+' min');
+  return (s.mode==='daily'?'Daily':s.mode==='weekly'?s.days.map(d=>days[d]).join(', '):s.date)+' · '+s.time+' '+s.tz;
+}
+function empty(title,text){return box('empty',el('b','',title),el('p','',text));}
+function pill(s){return el('span','pill '+s,statuses[s]);}
+function show(title,meta,text,save=false){
+  $('detailTitle').textContent=title;$('detailMeta').textContent=meta;$('detailText').textContent=text;
+  $('saveResult').hidden=!save;$('detail').showModal();
+}
+for(const b of all('[data-close]'))b.onclick=()=>b.closest('dialog').close();
+for(const d of all('dialog'))d.onclose=()=>{if(d.contains($('toast'))){$('toast').hidden=true;document.body.append($('toast'));}};
+function go(next){
+  tab=next;
+  for(const s of all('main>section'))s.hidden=s.id!==tab;
+  for(const b of all('[data-tab]'))b.classList.toggle('current',b.dataset.tab===tab);
+  if(tab==='memory'||tab==='models')loadDocs(tab==='models').catch(e=>toast(e.message,true));
+  if(tab==='models'||tab==='chat')loadModels();
+  if(tab==='inbox'&&state)renderRuns();
+  window.scrollTo(0,0);
+}
+for(const b of all('[data-tab],[data-go]'))b.onclick=()=>go(b.dataset.tab||b.dataset.go);
+function renderJobs(){
+  const jobs=state.jobs,next=jobs.find(j=>j.due);
+  $('active').textContent=jobs.filter(j=>j.state==='active').length;
+  $('paused').textContent=jobs.filter(j=>j.state==='paused').length;
+  $('running').textContent=jobs.filter(j=>j.last==='running').length;
+  $('nextTitle').textContent=next?next.spec.title:'No active timers';
+  $('nextTime').textContent=next?(next.due<=state.now?'Due now':stamp(next.due)+' · '+localZone):'Create or resume a task to begin.';
+  $('queueInfo').textContent='No subscription cap · '+state.workers+' workers · Next run times in '+localZone+'. Keep the scheduler running.';
+  const query=$('find').value.trim().toLowerCase(),filter=$('filter').value.toLowerCase();
+  const list=$('jobs');list.replaceChildren();
+  for(const j of jobs){
+    const s=j.spec;
+    if((filter&&filter!==j.state&&!(filter==='error'&&j.last==='error'))||!s.title.toLowerCase().includes(query))continue;
+    const main=box('grow',el('strong','',s.title),el('div','sub',names[s.kind]+' · '+cadence(s)));
+    main.append(el('div','sub',j.due?'Next · '+stamp(j.due):'No upcoming run'));
+    const ops=box('tools');
+    function add(label,fn,cls=''){
+      const b=button(label,fn,cls);b.setAttribute('aria-label',label+' · '+s.title);ops.append(b);
+    }
+    add('Run now',()=>act(j,'run'));
+    if(j.state!=='finished')add(j.state==='active'?'Pause':'Resume',()=>act(j,j.state==='active'?'pause':'resume'));
+    add('Edit',()=>edit(j));
+    if(j.last_id)add('Result',()=>readRun(j.last_id));
+    add('Delete',()=>act(j,'delete'),'danger');
+    const status=['error','running','interrupted'].includes(j.last)?j.last:j.state;
+    list.append(box('item task',main,pill(status),ops));
+  }
+  if(!list.children.length)list.append(jobs.length?empty('No matching tasks','Try another name or status.'):empty('Your queue is empty','Choose a template, create a task or import a workspace.'));
+  $('recipes').hidden=jobs.length>3;
+}
+async function act(j,action){
+  if(action==='delete'&&!confirm('Delete this task, its results and feed history?'))return;
+  await api('action',{id:j.id,action});
+  if(action==='run')toast('Started. Results appear in Inbox.');
+  await refresh(true);
+}
+async function readRun(id){
+  const r=await api('result',{id});
+  show(r.title,statuses[r.status]+' · '+r.cause+' · '+stamp(r.started),r.result||'In progress. Reopen when complete.',r.status==='ok');
+}
+click('saveResult',async()=>{
+  await api('note',{title:$('detailTitle').textContent,body:$('detailText').textContent});
+  $('detail').close();toast('Result saved to memory.');await refresh(true);
+});
+function renderRuns(){
+  const list=$('runs');list.replaceChildren();
+  for(const r of state.runs){
+    if($('runFilter').value&&r.status!==$('runFilter').value)continue;
+    const b=button('',()=>readRun(r.id),'item');b.setAttribute('aria-label',r.title);
+    b.append(box('grow',el('strong','',r.title),el('div','sub summary',r.preview||'Working…'),el('div','sub',stamp(r.started)+' · '+r.cause)),pill(r.status));list.append(b);
+  }
+  if(!list.children.length)list.append(empty('No runs here yet','Results appear after a scheduled or manual run.'));
+  if(tab==='inbox'){seen=state.runs[0]?.id||0;sessionStorage.setItem('seen',seen);$('count').textContent='';}
+}
+$('filter').onchange=$('find').oninput=()=>renderJobs();
+$('runFilter').onchange=()=>renderRuns();
+click('clearRuns',async()=>{if(confirm('Delete all finished results and errors?')){await api('clear');await refresh(true);}});
+function notices(){
+  const enabled='Notification' in window&&Notification.permission==='granted'&&localStorage.getItem('alerts')==='on';
+  $('notify').textContent=enabled?'Disable notifications':'Enable notifications';
+  const unread=state.runs.filter(r=>r.id>seen&&!['quiet','running'].includes(r.status)).length;
+  $('count').textContent=unread&&tab!=='inbox'?unread:'';
+  if(enabled&&lastRuns)for(const r of state.runs){
+    if((!lastRuns.has(r.id)||lastRuns.get(r.id)==='running')&&['ok','error'].includes(r.status)){
+      try{new Notification('AfterQuota · '+statuses[r.status],{body:r.title,tag:'afterquota-'+r.id});}catch{}
+    }
+  }
+  lastRuns=new Map(state.runs.map(r=>[r.id,r.status]));
+}
+click('notify',async()=>{
+  if(!('Notification' in window))throw new Error('Notifications unavailable in this browser.');
+  if(localStorage.getItem('alerts')==='on'&&Notification.permission==='granted')localStorage.removeItem('alerts');
+  else if(await Notification.requestPermission()==='granted')localStorage.setItem('alerts','on');
+  else throw new Error('Notifications require browser permission.');
+  notices();
+});
+async function refresh(force=false){
+  const seq=++requestId;
+  try{
+    const data=await api('state');
+    if(seq!==requestId)return;
+    const changed=!state||JSON.stringify(data.jobs)!==JSON.stringify(state.jobs)||JSON.stringify(data.runs)!==JSON.stringify(state.runs);
+    if(!state||($('profile').value===state.profile&&document.activeElement!==$('profile')))$('profile').value=data.profile;
+    state=data;$('saved').textContent=data.profile||'No custom instructions saved.';
+    $('demo').hidden=!data.demo;
+    const alive=data.beat&&data.now-data.beat<10;
+    $('offline').hidden=!!alive;$('worker').textContent=alive?'● Scheduler online':'Check scheduler';
+    $('where').textContent=localZone;
+    $('today').textContent=new Date().toLocaleDateString([],{weekday:'long',month:'short',day:'numeric'});
+    $('docCount').textContent='Documents · '+state.documents;
+    if(changed||force){notices();renderJobs();renderRuns();}
+  }catch(e){$('offline').hidden=false;$('worker').textContent='Disconnected';}
+}
+function checkbox(label,value){
+  const input=el('input');input.type='checkbox';input.value=value;
+  const node=el('label','check grow');node.append(input,label);return node;
+}
+days.forEach((d,i)=>$('days').append(checkbox(d,i)));
+function fields(){
+  const k=$('kind').value,m=$('mode').value;
+  $('aiGroup').hidden=k!=='ollama';$('model').required=k==='ollama';
+  $('feedGroup').hidden=!['feed','ollama'].includes(k);$('url').required=k==='feed';$('url').disabled=$('feedGroup').hidden;
+  $('urlLabel').textContent=k==='feed'?'Feed URL':'Optional feed · generate only on new entries';
+  $('promptLabel').textContent={reminder:'Reminder text',feed:'Keywords, separated by commas · optional',search:'Search terms',ollama:'Prompt'}[k];
+  $('prompt').required=k!=='feed';$('days').hidden=m!=='weekly';
+  for(const [name,on] of [['date',m==='once'],['time',m!=='interval'],['minutes',m==='interval']]){
+    $(name+'Group').hidden=!on;$(name).required=on;$(name).disabled=!on;
+  }
+  $('editHint').textContent=(editing?'Saving recalculates the next run. Changes reset feed tracking. ':'')+
+    (k==='feed'?'First run includes existing matches. Later runs report new items.':'Results appear in Inbox.');
+}
+$('kind').onchange=$('mode').onchange=fields;
+function edit(job=null,preset={}){
+  editing=job?.id??null;const s=job?.spec||preset;
+  $('editTitle').textContent=job?'Edit task':'New task';
+  for(const [k,v] of Object.entries({title:'',prompt:'',kind:'reminder',mode:'daily',url:'',model:models[0]||'qwen3:4b',minutes:60,time:'09:00',date:''}))$(k).value=s[k]??v;
+  $('tz').value=s.tz||localZone;if(!$('tz').value)$('tz').value='UTC';
+  $('enabled').checked=!job||job.state==='active';$('taskMemory').checked=!!s.memory;
+  all('#days input').forEach((b,i)=>b.checked=(s.days||[0,1,2,3,4]).includes(i));
+  fields();$('editor').showModal();
+}
+click('new',()=>edit());
+const templates={
+  reminder:{title:'Morning planning',prompt:'Pick a single priority for today.',time:'08:00'},
+  feed:{kind:'feed',title:'Ollama release watch',url:'https://github.com/ollama/ollama/releases.atom'},
+  ollama:{kind:'ollama',title:'Weekly briefing',memory:true,mode:'weekly',days:[0],prompt:'List unresolved tasks, deadlines and decisions in my project notes. Cite each source.'}
+};
+for(const b of all('[data-template]'))b.onclick=()=>edit(null,templates[b.dataset.template]);
+$('editForm').onsubmit=handle(async()=>{
+  const spec=Object.fromEntries(['title','prompt','kind','mode','time','date','tz','model','url'].map(k=>[k,$(k).value]));
+  spec.days=all('#days input:checked').map(b=>Number(b.value));spec.minutes=Number($('minutes').value);spec.memory=$('taskMemory').checked;
+  await api('save',{spec,id:editing,enabled:$('enabled').checked});
+  $('editor').close();$('find').value='';$('filter').value='';toast('Task saved.');await refresh(true);
+});
+async function loadDocs(pins=false){
+  const list=await api('docs',{query:pins?'':$('docQuery').value});
+  const host=$(pins?'pins':'documents');host.replaceChildren();
+  for(const d of list){
+    const view=async()=>{const doc=await api('read',{id:d.id});show(doc.title,doc.origin,doc.body);};
+    const remove=async()=>{
+      if(!confirm('Remove this document? Any copies in results or exports remain.'))return;
+      await api('forget',{id:d.id});await refresh(true);await loadDocs();
+    };
+    const meta=d.origin+' · '+d.size.toLocaleString()+' characters';
+    host.append(pins?box('row',checkbox(d.title+' · '+meta,d.id),button('Read',view)):
+      box('item',box('grow',el('strong','',d.title),el('div','sub',meta)),button('Read',view),button('Delete',remove,'danger')));
+  }
+  if(!list.length)host.append(empty('No matching documents','Add a note or bring in an export via Transfer.'));
+  if(pins&&list.length===200)host.append(el('p','hint','Newest 200 items. Add a short note to pin an older excerpt.'));
+}
+$('docQuery').oninput=()=>loadDocs().catch(e=>toast(e.message,true));
+click('note',()=>{$('noteForm').reset();$('noteDialog').showModal();});
+$('noteForm').onsubmit=handle(async()=>{
+  const r=await api('note',{title:$('noteTitle').value,body:$('noteBody').value});
+  $('noteDialog').close();toast(r.documents?'Note added.':'This note already exists.');
+  $('docQuery').value='';await refresh(true);await loadDocs();
+});
+click('saveProfile',async()=>{await api('profile',{profile:$('profile').value});await refresh(true);toast('Instructions saved.');});
+function say(role,text,sources=[]){
+  const bubble=box('msg '+role,el('div','cap',role==='user'?'You':role==='answer'?'Local model':'Memory'),el('pre','',text));
+  if(sources.length){
+    const d=el('details');d.append(el('summary','','Reference passages · '+sources.length),el('pre','',sources.join('\n\n')));bubble.append(d);
+  }
+  $('thread').append(bubble);$('thread').scrollTop=$('thread').scrollHeight;
+}
+function clearChat(){turns=[];$('thread').replaceChildren();$('question').value='';}
+function syncBrain(){$('useMemory').disabled=!$('brain').value;if(!$('brain').value)$('useMemory').checked=true;}
+$('brain').onchange=()=>{clearChat();syncBrain();};
+click('clearChat',clearChat);
+$('askForm').onsubmit=handle(busy('askButton',async()=>{
+  const prompt=$('question').value.trim(),model=$('brain').value,old=turns;
+  if(!prompt)return;
+  say('user',prompt);$('question').value='';
+  try{
+    const r=await api(model?'ask':'search',{prompt,model,history:turns.slice(-4),memory:$('useMemory').checked});
+    if(turns!==old)return;
+    if(!model)say('memory',r.sources.join('\n\n')||'No local matches.');
+    else{turns.push({role:'user',content:prompt},{role:'assistant',content:r.text});say('answer',r.text,r.sources);}
+  }catch(e){if(turns===old)$('question').value=prompt;throw e;}
+}));
+async function loadModels(){
+  try{models=await api('models');$('modelState').textContent=models.length?'Available locally · '+models.join(', '):'No local models found.';}
+  catch(e){models=[];$('modelState').textContent=e.message;}
+  const selected=$('brain').value;
+  $('brain').replaceChildren(new Option('Memory search · no model needed',''));$('modelList').replaceChildren();
+  for(const m of models){$('brain').add(new Option(m,m));$('modelList').append(new Option(m,m));}
+  if(models.includes(selected))$('brain').value=selected;
+  if(models.length&&!models.includes($('base').value)&&document.activeElement!==$('base'))$('base').value=models[0];
+  syncBrain();
+}
+function modelOptions(){return {base:$('base').value,target:$('target').value,pins:all('#pins input:checked').map(b=>Number(b.value))};}
+click('refresh',loadModels);
+click('recipe',async()=>{const r=await api('recipe',modelOptions());download(new Blob([r.text],{type:'text/plain'}),'Modelfile');});
+click('build',busy('build',async()=>{
+  if(!confirm('Create a persistent model in local Ollama using your instructions and pinned notes?'))return;
+  const r=await api('build',modelOptions());await loadModels();$('brain').value=r.model;clearChat();syncBrain();toast('Created '+r.model+'. Try it in Ask.');
+}));
+function discard(){
+  if(preview)api('cancel',{key:preview.key}).catch(()=>{});
+  preview=null;$('review').hidden=true;$('review').replaceChildren();
+}
+$('file').onchange=$('replies').onchange=discard;
+click('preview',busy('preview',async()=>{
+  discard();const file=$('file').files[0];
+  if(!file)throw new Error('Choose a file first.');
+  if(file.size>128*1024*1024)throw new Error('For large ZIP archives use the CLI in the README.');
+  preview=await api('preview',{},file);
+  const panel=$('review');panel.hidden=false;
+  panel.append(el('h2','','Review your selection'),el('p','',preview.documents.length+' documents · '+preview.tasks.length+' tasks · '+preview.skipped+' unsupported or empty chats. Tasks start paused.'));
+  const list=el('div');list.id='entries';
+  function choose(checked){for(const b of all('#entries input'))b.checked=checked;}
+  panel.append(box('row',button('Select all',()=>choose(true)),button('Select none',()=>choose(false))));
+  for(const key of ['documents','tasks']){
+    preview[key].forEach((d,i)=>{
+      const detail=key==='tasks'?names[d.kind]+' · '+cadence(d):d.origin+' · '+d.size.toLocaleString()+' characters';
+      const label=checkbox(d.title+' · '+detail,i);label.querySelector('input').dataset.group=key;
+      const inspect=async()=>{
+        const text=key==='tasks'?JSON.stringify(d,null,2):(await api('inspect',{key:preview.key,index:i})).body;
+        show(d.title,detail,text);
+      };
+      list.append(box('row',label,button('Preview',inspect)));
+    });
+  }
+  panel.append(list);
+  const profile=checkbox('Replace saved instructions with the text below',1);
+  if(preview.profile)panel.append(profile,el('pre','',preview.profile));
+  const save=async()=>{
+    const selection=k=>all('#entries input:checked').filter(b=>b.dataset.group===k).map(b=>Number(b.value));
+    const documents=selection('documents'),tasks=selection('tasks'),apply=profile.querySelector('input').checked;
+    if(!documents.length&&!tasks.length&&!apply)throw new Error('Select at least one item.');
+    const result=await api('restore',{key:preview.key,documents,tasks,profile:apply});
+    if(apply)$('profile').value=preview.profile;
+    preview=null;discard();$('file').value='';
+    toast('Added '+result.documents+' documents and '+result.tasks+' paused tasks. Duplicates skipped.');
+    await refresh(true);
+  };
+  panel.append(box('right',button('Discard',discard),button('Import selected',save,'primary')));
+  panel.scrollIntoView({block:'start'});
+}));
+click('export',busy('export',async()=>{
+  const data=await api('export',{documents:$('exDocs').checked,tasks:$('exJobs').checked,profile:$('exProfile').checked});
+  download(data,'workspace.aqlocal.json');
+}));
+async function init(){
+  $('new').disabled=true;
+  try{
+    for(const name of await api('zones'))$('tz').add(new Option(name,name));
+    await refresh(true);$('new').disabled=false;setInterval(()=>refresh(),2500);
+    if(location.hash==='#inbox')go('inbox');
+  }catch(e){$('offline').hidden=false;toast('Cannot connect to scheduler. Reload after startup.',true);}
+}
+init();
