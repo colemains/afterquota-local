@@ -10,8 +10,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote
 from zoneinfo import available_timezones
-from . import model, transfer
-from .schedule import string
+from . import folders, model, tools, transfer
+from .schedule import string, normalize
 from .engine import references
 
 WEB = Path(__file__).with_name("web")
@@ -42,7 +42,7 @@ class Service:
         key = secrets.token_urlsafe(18)
         with self.guard:
             self.preview = (time.monotonic()+900,key,batch)
-        return dict(key=key,documents=[dict(title=d["title"],origin=d["origin"],size=len(d["body"]))
+        return dict(key=key,documents=[dict(title=d["title"],origin=d["origin"],size=len(d["body"]),folder=d.get("folder"))
                                        for d in batch["documents"]],tasks=batch["tasks"],
                     profile=batch["profile"],skipped=batch["skipped"])
 
@@ -66,7 +66,7 @@ class Service:
             if not isinstance(ids,list) or any(type(i)is not int or not 0<=i<len(batch[key]) for i in ids):
                 raise ValueError("Invalid selection.")
             changes[key] = [batch[key][i] for i in dict.fromkeys(ids)]
-        result = self.store.restore(changes,p.get("profile") is True)
+        result = self.store.restore(changes,p.get("profile") is True,p.get("folders") is True)
         self.cancel(p)
         return result
 
@@ -76,6 +76,34 @@ class Service:
             return dict(db.snapshot(),workers=self.engine.workers,beat=self.engine.beat,demo=self.demo,now=int(time.time()))
         if route=="zones":
             return self.zones
+        if route=="schedule-preview":
+            return tools.preview(normalize(p.get("spec")))
+        if route=="history":
+            return db.history(ident(p.get("id")))
+        if route=="chats":
+            with db.db() as conn:
+                conn.execute("BEGIN")
+                return folders.listing(conn,p.get("scope","all"),string(p.get("query",""),300,"Filter",True),p.get("page",0))
+        if route=="save-chat":
+            return db.restore({"documents":[transfer.document(p.get("title"),p.get("body"),"Local chat")]})
+        if route in ("folder","remove-folder","move-chat","auto-file","organize","reconsider"):
+            with db.db(True) as conn:
+                if route=="folder":
+                    fid = ident(p["id"]) if p.get("id") is not None else None
+                    return {"id":folders.folder(conn,p.get("name"),fid)}
+                if route=="remove-folder":
+                    conn.execute("DELETE FROM folders WHERE id=?",(ident(p.get("id")),))
+                elif route=="move-chat":
+                    fid = ident(p["folder"]) if p.get("folder") is not None else None
+                    folders.move(conn,ident(p.get("id")),fid)
+                elif route=="reconsider":
+                    conn.execute("DELETE FROM filing WHERE doc=? AND method='held'",(ident(p.get("id")),))
+                elif route=="auto-file":
+                    conn.execute("INSERT OR REPLACE INTO settings VALUES('auto_file',?)",
+                                 ("1" if p.get("enabled") is True else "0",))
+                elif route=="organize":
+                    return folders.organize(conn)
+                return {"ok":True}
         if route=="save":
             job = ident(p["id"]) if p.get("id") is not None else None
             return {"id":db.save(p.get("spec"),p.get("enabled") is True,job)}
@@ -206,7 +234,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("Expected an object.")
             if route=="export":
                 return self.reply(transfer.export(app.store,p.get("documents") is True,p.get("tasks") is True,
-                                                   p.get("profile") is True),download=True)
+                                                   p.get("profile") is True,p.get("folders") is True),download=True)
             self.reply(app.request(route,p))
         except (UnicodeError,RecursionError,TypeError,AttributeError,KeyError,OverflowError,zipfile.BadZipFile,zlib.error,EOFError,IndexError):
             self.reply({"error":"Malformed data or unsupported export."},400)

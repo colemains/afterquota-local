@@ -7,6 +7,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from . import folders
 from .schedule import next_due, normalize, string
 from .transfer import document
 
@@ -15,6 +16,7 @@ PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY AUTOINCREMENT,spec TEXT NOT NULL,due INTEGER,state TEXT);
 CREATE INDEX IF NOT EXISTS due_jobs ON jobs(due);
+CREATE INDEX IF NOT EXISTS task_definitions ON jobs(spec);
 CREATE TABLE IF NOT EXISTS runs(
  id INTEGER PRIMARY KEY AUTOINCREMENT,job INTEGER REFERENCES jobs(id) ON DELETE CASCADE,
  title TEXT,kind TEXT,cause TEXT,scheduled INTEGER,started INTEGER,ended INTEGER,status TEXT,result TEXT DEFAULT '');
@@ -37,7 +39,7 @@ class Store:
         self.home.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path = self.home / "local.sqlite3"
         with self.db() as db:
-            db.executescript(SCHEMA)
+            db.executescript(SCHEMA+folders.SCHEMA)
 
     @contextmanager
     def db(self, write=False):
@@ -63,9 +65,12 @@ class Store:
         with self.db(True) as db:
             db.execute("INSERT OR REPLACE INTO settings VALUES('profile',?)",(string(text,4000,"Instructions",True),))
 
-    def restore(self, batch, apply_profile=False):
+    def restore(self, batch, apply_profile=False, apply_folders=False):
         added = jobs = 0
         with self.db(True) as db:
+            auto = folders.enabled(db)
+            before = db.execute("SELECT coalesce(max(id),0) FROM docs").fetchone()[0]
+            chats = False
             for raw in batch.get("documents", []):
                 d = document(raw["title"], raw["body"], raw["origin"])
                 fingerprint = hashlib.sha256(canonical(d).encode()).hexdigest()
@@ -73,9 +78,17 @@ class Store:
                                  (fingerprint,d["title"],d["body"],d["origin"]))
                 if row.rowcount:
                     added += 1
+                    if d["origin"] in folders.ORIGINS:
+                        chats = True
+                        if apply_folders and raw.get("folder"):
+                            fid = folders.folder(db,raw["folder"],reuse=True)
+                            db.execute("INSERT INTO filing(doc,folder,method) VALUES(?,?,'restored')",
+                                       (row.lastrowid,fid))
                     db.executemany("INSERT INTO passages(title,passage,doc,part) VALUES(?,?,?,?)",
                                    ((d["title"],d["body"][i:i+1050],row.lastrowid,i//900+1)
                                     for i in range(0,len(d["body"]),900)))
+            if chats and auto:
+                folders.organize(db,before)
             for raw in batch.get("tasks", []):
                 spec = canonical(normalize(raw))
                 if not db.execute("SELECT 1 FROM jobs WHERE spec=?", (spec,)).fetchone():
@@ -131,6 +144,50 @@ class Store:
                 db.execute("DELETE FROM seen WHERE job=?",(job,))
             return job
 
+    def add_tasks(self, raw, enabled=True, now=None):
+        """Create a reviewed batch atomically. Replays preserve paused jobs and timers."""
+        if not isinstance(raw, list) or not raw:
+            raise ValueError("Supply a task or a nonempty list of tasks.")
+        now = int(time.time()) if now is None else now
+        results = []
+        with self.db(True) as db:
+            for item in raw:
+                spec = normalize(item)
+                key = canonical(spec)
+                row = db.execute("SELECT id,state,due FROM jobs WHERE spec=? ORDER BY id LIMIT 1",(key,)).fetchone()
+                if row:
+                    results.append(dict(row,created=False))
+                    continue
+                due = next_due(spec,now) if enabled else None
+                if enabled and due is None:
+                    raise ValueError("Choose a future time.")
+                state = "active" if enabled else "paused"
+                job = db.execute("INSERT INTO jobs(spec,due,state) VALUES(?,?,?)",(key,due,state)).lastrowid
+                results.append(dict(id=job,state=state,due=due,created=True))
+        return results
+
+    def pulse(self, now):
+        with self.db(True) as db:
+            db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('last_tick',?)",(str(now),))
+
+    def health(self):
+        now = int(time.time())
+        with self.db() as db:
+            db.execute("BEGIN")
+            row = db.execute("SELECT value FROM settings WHERE key='last_tick'").fetchone()
+            tick = int(row[0]) if row else 0
+            counts = dict(db.execute("SELECT state,count(*) FROM jobs GROUP BY state"))
+            due = db.execute("SELECT count(*) FROM jobs WHERE state='active' AND due<=?",(now,)).fetchone()[0]
+            return dict(tasks=sum(counts.values()),active=counts.get("active",0),paused=counts.get("paused",0),
+                        due=due,recent_heartbeat=bool(tick and 0<=now-tick<30),last_tick=tick or None)
+
+    def history(self, job):
+        with self.db() as db:
+            if not db.execute("SELECT 1 FROM jobs WHERE id=?",(job,)).fetchone():
+                raise ValueError("Task not found.")
+            return [dict(r) for r in db.execute("""SELECT id,title,kind,status,cause,scheduled,started,ended,
+                    substr(result,1,165) preview FROM runs WHERE job=? ORDER BY id DESC LIMIT 100""",(job,))]
+
     @staticmethod
     def idle(db, job):
         row = db.execute("SELECT * FROM jobs WHERE id=?",(job,)).fetchone()
@@ -148,6 +205,8 @@ class Store:
             elif action == "pause":
                 db.execute("UPDATE jobs SET state='paused',due=NULL WHERE id=?",(job,))
             elif action == "resume":
+                if row["state"]=="active":
+                    return
                 due = next_due(json.loads(row["spec"]),int(time.time()))
                 if due is None:
                     raise ValueError("Choose a future date before resuming.")
