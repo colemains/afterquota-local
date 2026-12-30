@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*.sqlite*
+*.db*
+.env*
+.venv/
+*.log
+*.zip
+*.bundle
+*.aqlocal.json
+!examples/start.aqlocal.json
+conversations*.json
+Modelfile
+private/
