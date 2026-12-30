@@ -1,0 +1,9 @@
+[
+  {"kind":"reminder","title":"Day plan","prompt":"Write the single most important outcome for today.","mode":"daily","time":"08:30","tz":"UTC"},
+  {"kind":"reminder","title":"Screen break","prompt":"Rest your eyes and stretch.","mode":"interval","minutes":90},
+  {"kind":"search","title":"Review notes","prompt":"review deadline","mode":"weekly","days":[0,2,4],"time":"10:00","tz":"UTC"},
+  {"kind":"reminder","title":"Wrap up","prompt":"Write down the next step before signing off.","mode":"weekly","days":[0,1,2,3,4],"time":"17:00","tz":"UTC"},
+  {"kind":"reminder","title":"End of month","prompt":"Test the latest backup.","mode":"monthly","day":31,"time":"11:00","tz":"UTC"},
+  {"kind":"reminder","title":"Weekly review","prompt":"Archive completed projects and review open questions.","mode":"weekly","days":[4],"time":"16:00","tz":"UTC"},
+  {"kind":"search","title":"Upcoming decisions","prompt":"pending decision","mode":"interval","minutes":720}
+]
