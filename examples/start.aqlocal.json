@@ -1,0 +1,12 @@
+{
+  "format": "afterquota-local/v1",
+  "profile": "Give a brief answer and state what still needs checking. Cite the matching source.",
+  "documents": [
+    {"origin":"Example","title":"Atlas release plan","body":"The Atlas pilot starts with a restore drill. Check that the archive opens on the spare laptop. Record the restore time and verify the number of documents before the next release."}
+  ],
+  "tasks": [
+    {"kind":"search","mode":"weekly","days":[0],"time":"09:00","tz":"UTC","title":"Atlas planning","prompt":"Atlas pilot restore"},
+    {"kind":"reminder","mode":"interval","minutes":60,"tz":"UTC","title":"Focus break","prompt":"Stand up, get some water, and choose your next priority."},
+    {"kind":"ollama","model":"qwen3:4b","memory":true,"mode":"daily","time":"08:00","tz":"UTC","title":"Atlas briefing","prompt":"From the Atlas pilot plan, give the next release step and identify what still needs checking."}
+  ]
+}
