@@ -35,11 +35,21 @@ python3 -m afterquota
 The dashboard opens at **http://127.0.0.1:8765/**. Open that address directly if the browser stays closed. Keep the terminal and computer running. Closing the browser stops desktop alerts, while the scheduler continues to write to Inbox. Press Ctrl+C in the terminal to stop the service.
 
 1. Choose **Schedules → New task** and enter a name.
-2. Choose **Send a reminder to Inbox**. Enter a short note, set the frequency to **Every N minutes** and enter 1. Leave **Enable after saving** checked.
+2. Choose **Send a reminder to Inbox**. Enter a short note, set the frequency to **Every N minutes or seconds**, enter 1 and leave the unit on **Minutes**. Leave **Enable after saving** checked.
 3. Choose **Save task**. Use **Run now** to test immediately. Open **Inbox** to see the result and verify that the one-minute timer also fires.
 4. Pause or delete the test task. Add tasks as needed. Each has a separate schedule and result history.
 
 For a temporary workspace preloaded with seven sample tasks, stop the normal server and run `python -m afterquota --demo`. On Windows use `py -3` in place of `python` if needed. On macOS and Linux use `python3`. Demo data disappears on exit. A model you explicitly create in Ollama and any downloaded files persist.
+
+## Run a task whenever you need it
+
+**Schedules → Run now** requests an extra run at any time. For a group, choose **Run active tasks**, review the list and choose **Run selected**. You can run the same task several times in an hour. Its regular timer stays in place. For example, if a daily briefing is due at 9 AM and you run it at 8:45, it will still run at 9 AM.
+
+- If every worker is busy or that task is already running, the request waits in the local database. Use **Cancel queued** before it starts. Repeat clicks while a request is waiting share a single request.
+- For automatic checks every 5, 10 or 15 minutes, choose **Every N minutes or seconds**. Local reminders, searches and local model prompts can repeat as often as once a second. Automatic public feed checks start at one minute. Check the source's usage policy before setting a high frequency.
+- Run `python -m afterquota tasks list` to find an ID, then `python -m afterquota tasks run 7` to trigger task 7. See the [on-demand guide](docs/scheduling.md#on-demand-runs) for batch runs and opt-in AI client access.
+
+**Existing installations.** Stop the previous scheduler, back up the private data directory, then launch this version from its extracted folder. Repoint any existing startup service to the new installation. Keep all clients on the same version. Older versions cannot schedule second-based intervals or process waiting requests.
 
 ## Create schedules from any of three entry points
 
@@ -49,7 +59,7 @@ For a temporary workspace preloaded with seven sample tasks, stop the normal ser
 | Terminal or script | Run `python -m afterquota tasks preview examples/schedules.json` and then `python -m afterquota tasks add examples/schedules.json` to create seven active local tasks. |
 | Compatible AI client | Run `python -m afterquota mcp --config` and add the printed entry to a local stdio MCP client. Ask it to preview and create a reminder. |
 
-Keep a scheduler running separately from your AI client. Run `python -m afterquota status` to check the queue. The [scheduling guide](docs/scheduling.md) covers batch creation, retries, a headless timer, history, privacy and client setup.
+Keep a scheduler running separately from your AI client. Run `python -m afterquota status` to check the queue. The [scheduling guide](docs/scheduling.md) covers batch creation, manual triggers, a headless timer, history, privacy and client setup.
 
 ## Organize a chat collection
 

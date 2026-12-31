@@ -103,10 +103,14 @@ def main():
         return
     store = Store(args.home.expanduser().resolve())
     if args.cmd=="mcp":
+        if args.allow_run:
+            available = {job["id"] for job in store.snapshot()["jobs"]}
+            if not set(args.allow_run)<=available:
+                raise ValueError("Review --allow-run IDs against tasks list for this workspace.")
         if args.config:
-            print(json.dumps(tools.config(store),indent=2))
+            print(json.dumps(tools.config(store,args.allow_run),indent=2))
         else:
-            tools.serve(store)
+            tools.serve(store,args.allow_run)
     elif args.cmd=="tick":
         print(json.dumps({"run_ids":Engine(store,args.workers).tick()}))
     elif args.cmd=="tasks":

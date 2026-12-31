@@ -8,6 +8,7 @@ from pathlib import Path
 
 from . import __version__
 from .schedule import next_due, normalize, zone
+from .engine import Engine
 
 FIELDS = {
     "title": {"type":"string","maxLength":120},
@@ -16,6 +17,8 @@ FIELDS = {
     "mode": {"enum":["once","interval","daily","weekly","monthly"],"type":"string"},
     "tz": {"type":"string","description":"IANA time zone. Defaults to UTC."},
     "minutes": {"type":"integer","minimum":1,"maximum":525600,"description":"Interval only."},
+    "seconds": {"type":"integer","minimum":1,"maximum":31536000,
+                "description":"Interval only. Supply minutes or seconds. Public feeds require at least 60 seconds."},
     "date": {"type":"string","description":"Once only, YYYY-MM-DD."},
     "time": {"type":"string","description":"24-hour HH:MM, required except for intervals."},
     "days": {"type":"array","items":{"type":"integer","minimum":0,"maximum":6},"description":"Weekly only, Monday 0 through Sunday 6."},
@@ -42,7 +45,12 @@ def validate(raw):
     if "memory" in raw and type(raw["memory"]) is not bool:
         raise ValueError("Memory must be true or false.")
     spec = normalize(raw)
-    if any(k not in spec for k in raw if not (k=="url" and raw[k]=="" and spec["kind"]=="ollama")):
+    unused = raw.keys()-spec.keys()
+    if spec["kind"]=="ollama" and raw.get("url")=="":
+        unused.discard("url")
+    if spec["mode"]=="interval" and "minutes" in spec:
+        unused.discard("seconds")
+    if unused:
         raise ValueError("Remove fields that do not apply to this action and frequency.")
     return spec
 
@@ -60,7 +68,13 @@ def preview(spec, now=None):
     return {"times":times,"tz":spec["tz"]}
 
 
-def use(store, name, args):
+def use(store, name, args, allow_run=()):
+    if name=="run_schedule":
+        if (not isinstance(args,dict) or set(args)!={"id"} or type(args["id"]) is not int
+                or args["id"] not in allow_run):
+            raise ValueError("Choose an explicitly allowed active task ID.")
+        ticket = store.request_runs([args["id"]],active_only=True)[0]
+        return dict(ticket,accepted=True,recent_heartbeat=store.health()["recent_heartbeat"])
     if name=="scheduler_status":
         if args!={}:
             raise ValueError("This tool has no parameters.")
@@ -76,9 +90,19 @@ def use(store, name, args):
 
 
 class Session:
-    def __init__(self,store):
+    def __init__(self,store,allow_run=()):
         self.store = store
         self.phase = "new"
+        self.allow_run = sorted(set(allow_run))
+        self.tools = list(TOOLS)
+        if self.allow_run:
+            self.tools.append({
+                "name":"run_schedule",
+                "description":"Queue one extra run of an approved active local task. May contact its configured feed. Requires a running scheduler or tick. Leaves the timer unchanged.",
+                "inputSchema":{"type":"object","properties":{"id":{"type":"integer","enum":self.allow_run}},
+                               "required":["id"],"additionalProperties":False},
+                "annotations":{"readOnlyHint":False,"idempotentHint":False,"openWorldHint":True}
+            })
 
     def process(self,req):
         rid = req.get("id") if isinstance(req,dict) else None
@@ -109,12 +133,12 @@ class Session:
         elif self.phase!="ready":
             return failure(-32002,"Complete initialization first")
         elif method=="tools/list":
-            result = {"tools":TOOLS}
+            result = {"tools":self.tools}
         elif method=="tools/call":
-            if params.get("name") not in [t["name"] for t in TOOLS]:
+            if params.get("name") not in [t["name"] for t in self.tools]:
                 return failure(-32602,"Unknown tool")
             try:
-                data = use(self.store,params["name"],params.get("arguments",{}))
+                data = use(self.store,params["name"],params.get("arguments",{}),self.allow_run)
                 result = {"content":[{"type":"text","text":json.dumps(data)}],"isError":False}
             except (ValueError,TypeError,OverflowError) as e:
                 result = {"content":[{"type":"text","text":str(e)[:240]}],"isError":True}
@@ -125,8 +149,8 @@ class Session:
         return {"jsonrpc":"2.0","id":rid,"result":result}
 
 
-def serve(store):
-    session = Session(store)
+def serve(store,allow_run=()):
+    session = Session(store,allow_run)
     limit = 128 * 1024
     stream = sys.stdin.buffer
     while line := stream.readline(limit+1):
@@ -142,14 +166,19 @@ def serve(store):
             print(json.dumps(response),flush=True)
 
 
-def config(store):
+def config(store,allow_run=()):
     script = Path(__file__).resolve().parents[1]/"scripts"/"local_tools.py"
-    return {"mcpServers":{"afterquota-local":{"command":sys.executable,
-            "args":[str(script),"--home",str(store.home),"mcp"]}}}
+    args = [str(script),"--home",str(store.home),"mcp"]
+    for job in sorted(set(allow_run)):
+        args.extend(["--allow-run",str(job)])
+    return {"mcpServers":{"afterquota-local":{"command":sys.executable,"args":args}}}
 
 
 def arguments(sub):
-    sub.add_parser("mcp",help="Serve local scheduling tools via stdio").add_argument(
+    mcp = sub.add_parser("mcp",help="Serve local scheduling tools via stdio")
+    mcp.add_argument("--allow-run",action="append",type=int,default=[],metavar="ID",
+                     help="Opt in to manual triggers for this active task ID. Repeat for more IDs.")
+    mcp.add_argument(
         "--config",action="store_true",help="Print the local launch configuration and exit")
     sub.add_parser("tick",help="Process due timers once, without a dashboard")
     tasks = sub.add_parser("tasks",help="Manage schedules using JSON").add_subparsers(dest="op",required=True)
@@ -159,11 +188,25 @@ def arguments(sub):
         if op=="add":
             cmd.add_argument("--paused",action="store_true")
     tasks.add_parser("list")
+    run = tasks.add_parser("run",help="Run task IDs now, or run every active task.")
+    run.add_argument("ids",nargs="*",type=int,metavar="ID")
+    run.add_argument("--all-active",action="store_true",help="Include every active task, including network feeds.")
+    run.add_argument("--queue-only",action="store_true",help="Always leave execution to the scheduler or next tick.")
+    tasks.add_parser("cancel",help="Cancel one waiting manual run").add_argument("id",type=int,help="Run ID")
     for op in ("pause","resume","delete","history","result"):
         tasks.add_parser(op).add_argument("id",type=int,help="Run ID" if op=="result" else "Task ID")
 
 
 def tasks(store,args):
+    if args.op=="run":
+        if bool(args.ids)==args.all_active:
+            raise ValueError("Supply task IDs or --all-active.")
+        requests = store.request_runs(None if args.all_active else args.ids,active_only=args.all_active)
+        if not args.queue_only:
+            Engine(store).run_requested(requests)
+        return [dict(r,status=store.run(r["id"])["status"]) for r in requests]
+    if args.op=="cancel":
+        return store.cancel_request(args.id)
     if args.op=="list":
         return store.snapshot()["jobs"]
     if args.op in ("add","preview"):
