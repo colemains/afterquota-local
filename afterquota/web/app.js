@@ -284,7 +284,7 @@ $('editForm').oninput=()=>{$('projected').textContent='';};
 click('project',async()=>{
   const spec=taskSpec(),result=await api('schedule-preview',{spec});
   if(JSON.stringify(spec)!==JSON.stringify(taskSpec()))return;
-  $('projected').textContent=result.event?cadence(result)+' · No timer':result.tz+' · '+result.times.map(x=>x.slice(0,19).replace('T',' ')).join(' · ');
+  $('projected').textContent=result.event?cadence(spec)+' · No timer':result.tz+' · '+result.times.map(x=>x.slice(0,19).replace('T',' ')).join(' · ');
 });
 $('editForm').onsubmit=handle(async()=>{
   await api('save',{spec:taskSpec(),id:editing,enabled:$('enabled').checked});
