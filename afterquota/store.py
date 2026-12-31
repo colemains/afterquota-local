@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import folders
-from .schedule import next_due, normalize, string
+from .schedule import next_due, normalize, signal_name, string
 from .transfer import document
 
 SCHEMA = """
@@ -22,7 +22,8 @@ CREATE TABLE IF NOT EXISTS runs(
  title TEXT,kind TEXT,cause TEXT,scheduled INTEGER,started INTEGER,ended INTEGER,status TEXT,result TEXT DEFAULT '');
 CREATE UNIQUE INDEX IF NOT EXISTS one_run ON runs(job) WHERE status='running';
 CREATE INDEX IF NOT EXISTS history ON runs(job,id DESC);
-CREATE UNIQUE INDEX IF NOT EXISTS one_queued ON runs(job) WHERE status='queued';
+CREATE UNIQUE INDEX IF NOT EXISTS queued_by_cause ON runs(job,cause) WHERE status='queued';
+DROP INDEX IF EXISTS one_queued;
 CREATE INDEX IF NOT EXISTS waiting_runs ON runs(scheduled,id) WHERE status='queued';
 CREATE TABLE IF NOT EXISTS seen(job INTEGER REFERENCES jobs(id) ON DELETE CASCADE,item TEXT,PRIMARY KEY(job,item));
 CREATE TABLE IF NOT EXISTS docs(id INTEGER PRIMARY KEY AUTOINCREMENT,fingerprint TEXT UNIQUE,title TEXT,body TEXT,origin TEXT);
@@ -72,7 +73,7 @@ class Store:
         with self.db(True) as db:
             auto = folders.enabled(db)
             before = db.execute("SELECT coalesce(max(id),0) FROM docs").fetchone()[0]
-            chats = False
+            events = set()
             for raw in batch.get("documents", []):
                 d = document(raw["title"], raw["body"], raw["origin"])
                 fingerprint = hashlib.sha256(canonical(d).encode()).hexdigest()
@@ -80,8 +81,11 @@ class Store:
                                  (fingerprint,d["title"],d["body"],d["origin"]))
                 if row.rowcount:
                     added += 1
+                    events.add("document")
+                    if d["origin"] == "Note":
+                        events.add("note")
                     if d["origin"] in folders.ORIGINS:
-                        chats = True
+                        events.add("chat")
                         if apply_folders and raw.get("folder"):
                             fid = folders.folder(db,raw["folder"],reuse=True)
                             db.execute("INSERT INTO filing(doc,folder,method) VALUES(?,?,'restored')",
@@ -89,7 +93,7 @@ class Store:
                     db.executemany("INSERT INTO passages(title,passage,doc,part) VALUES(?,?,?,?)",
                                    ((d["title"],d["body"][i:i+1050],row.lastrowid,i//900+1)
                                     for i in range(0,len(d["body"]),900)))
-            if chats and auto:
+            if "chat" in events and auto:
                 folders.organize(db,before)
             for raw in batch.get("tasks", []):
                 spec = canonical(normalize(raw))
@@ -98,6 +102,8 @@ class Store:
                     jobs += 1
             if apply_profile and batch.get("profile"):
                 db.execute("INSERT OR REPLACE INTO settings VALUES('profile',?)",(string(batch["profile"],4000,"Profile"),))
+            if events:
+                self._trigger(db,events)
         return {"documents":added,"tasks":jobs}
 
     def docs(self, query=""):
@@ -134,7 +140,7 @@ class Store:
         spec = normalize(raw)
         now = int(time.time()) if now is None else now
         due = next_due(spec,now) if enabled else None
-        if enabled and due is None:
+        if enabled and due is None and spec["mode"]!="event":
             raise ValueError("Choose a future time.")
         values = (canonical(spec),due,"active" if enabled else "paused")
         with self.db(True) as db:
@@ -161,7 +167,7 @@ class Store:
                     results.append(dict(row,created=False))
                     continue
                 due = next_due(spec,now) if enabled else None
-                if enabled and due is None:
+                if enabled and due is None and spec["mode"]!="event":
                     raise ValueError("Choose a future time.")
                 state = "active" if enabled else "paused"
                 job = db.execute("INSERT INTO jobs(spec,due,state) VALUES(?,?,?)",(key,due,state)).lastrowid
@@ -181,8 +187,37 @@ class Store:
             counts = dict(db.execute("SELECT state,count(*) FROM jobs GROUP BY state"))
             due = db.execute("SELECT count(*) FROM jobs WHERE state='active' AND due<=?",(now,)).fetchone()[0]
             pending = db.execute("SELECT count(*) FROM runs WHERE status='queued'").fetchone()[0]
-            return dict(queued=pending,tasks=sum(counts.values()),active=counts.get("active",0),paused=counts.get("paused",0),
+            running = db.execute("SELECT count(*) FROM runs WHERE status='running'").fetchone()[0]
+            events = db.execute("SELECT count(*) FROM jobs WHERE state='active' AND due IS NULL").fetchone()[0]
+            return dict(running=running,active_timers=counts.get("active",0)-events,active_events=events,
+                        queued=pending,tasks=sum(counts.values()),active=counts.get("active",0),paused=counts.get("paused",0),
                         due=due,recent_heartbeat=bool(tick and 0<=now-tick<30),last_tick=tick or None)
+
+    @staticmethod
+    def _queue(db, job, spec, cause, now):
+        queued = db.execute("SELECT id FROM runs WHERE job=? AND cause=? AND status='queued'",
+                            (job,cause)).fetchone()
+        if queued:
+            return dict(job=job,id=queued[0],created=False)
+        rid = db.execute("""INSERT INTO runs(job,title,kind,cause,scheduled,status)
+                          VALUES(?,?,?,?,?,'queued')""",(job,spec["title"],spec["kind"],cause,now)).lastrowid
+        return dict(job=job,id=rid,created=True)
+
+    def _trigger(self, db, events, topic=None):
+        # Runs and the change that triggered them commit together. Never copy
+        # documents, input data or commands into an event.
+        now = int(time.time())
+        tickets = []
+        for row in db.execute("SELECT id,spec FROM jobs WHERE state='active' AND due IS NULL ORDER BY id"):
+            spec = json.loads(row["spec"])
+            if spec["mode"]=="event" and spec["event"] in events and spec.get("topic")==topic:
+                tickets.append(self._queue(db,row["id"],spec,"event",now))
+        return tickets
+
+    def emit(self, topic):
+        name = signal_name(topic)
+        with self.db(True) as db:
+            return self._trigger(db,{"signal"},name)
 
     def request_runs(self, jobs, active_only=False, now=None):
         """Accept a batch atomically. One pending manual request per job survives restart."""
@@ -197,14 +232,7 @@ class Store:
                 row = db.execute("SELECT state,spec FROM jobs WHERE id=?",(job,)).fetchone()
                 if not row or (active_only and row["state"]!="active"):
                     raise ValueError("A selected task is unavailable. Refresh the task list.")
-                queued = db.execute("SELECT id FROM runs WHERE job=? AND status='queued'",(job,)).fetchone()
-                if queued:
-                    rid = queued[0]
-                else:
-                    spec = json.loads(row["spec"])
-                    rid = db.execute("""INSERT INTO runs(job,title,kind,cause,scheduled,status)
-                       VALUES(?,?,?,'manual',?,'queued')""",(job,spec["title"],spec["kind"],now)).lastrowid
-                requests.append(dict(job=job,id=rid,created=not bool(queued)))
+                requests.append(self._queue(db,job,json.loads(row["spec"]),"manual",now))
             return requests
 
     def cancel_request(self, rid):
@@ -247,8 +275,9 @@ class Store:
             elif action == "resume":
                 if row["state"]=="active":
                     return
-                due = next_due(json.loads(row["spec"]),int(time.time()))
-                if due is None:
+                spec = json.loads(row["spec"])
+                due = next_due(spec,int(time.time()))
+                if due is None and spec["mode"]!="event":
                     raise ValueError("Choose a future date before resuming.")
                 db.execute("UPDATE jobs SET state='active',due=? WHERE id=?",(due,job))
             else:
@@ -259,8 +288,9 @@ class Store:
             db.execute("BEGIN")
             jobs = []
             for r in db.execute("""SELECT j.*,r.status last,r.ended,r.id last_id,
-                q.id queued_id,b.id running_id FROM jobs j
-                LEFT JOIN runs q ON q.job=j.id AND q.status='queued'
+                q.id queued_id,e.id event_id,b.id running_id FROM jobs j
+                LEFT JOIN runs q ON q.job=j.id AND q.status='queued' AND q.cause='manual'
+                LEFT JOIN runs e ON e.job=j.id AND e.status='queued' AND e.cause='event'
                 LEFT JOIN runs b ON b.job=j.id AND b.status='running'
                 LEFT JOIN runs r ON r.id=(SELECT id FROM runs WHERE job=j.id ORDER BY id DESC LIMIT 1)
                 ORDER BY j.due IS NULL,j.due,j.id"""):
@@ -311,7 +341,7 @@ class Store:
                      UNION ALL SELECT j.id,j.spec,j.due,NULL,j.due,1 FROM jobs j
                      WHERE j.due<=? AND j.state='active' AND
                      NOT EXISTS (SELECT 1 FROM runs WHERE job=j.id AND status='running')
-                     ORDER BY ready,priority,id""",(now,now))
+                     ORDER BY ready,priority,id,rid""",(now,now))
                 row = next((r for r in rows if not skip_model or json.loads(r["spec"])["kind"]!="ollama"),None)
                 if row is None:
                     return None

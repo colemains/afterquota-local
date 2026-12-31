@@ -7,20 +7,22 @@ from datetime import datetime
 from pathlib import Path
 
 from . import __version__
-from .schedule import next_due, normalize, zone
+from .schedule import EVENTS, next_due, normalize, zone
 from .engine import Engine
 
 FIELDS = {
     "title": {"type":"string","maxLength":120},
     "kind": {"enum":["reminder","search","feed","ollama"],"type":"string"},
     "prompt": {"type":"string","maxLength":8000,"description":"Text, search terms, local prompt or comma-separated feed keywords."},
-    "mode": {"enum":["once","interval","daily","weekly","monthly"],"type":"string"},
+    "mode": {"enum":["once","interval","daily","weekly","monthly","event"],"type":"string"},
+    "event": {"type":"string","enum":list(EVENTS),"description":"Local event only. No feeds."},
+    "topic": {"type":"string","maxLength":64,"description":"Exact name for a local signal only."},
     "tz": {"type":"string","description":"IANA time zone. Defaults to UTC."},
     "minutes": {"type":"integer","minimum":1,"maximum":525600,"description":"Interval only."},
     "seconds": {"type":"integer","minimum":1,"maximum":31536000,
                 "description":"Interval only. Supply minutes or seconds. Public feeds require at least 60 seconds."},
     "date": {"type":"string","description":"Once only, YYYY-MM-DD."},
-    "time": {"type":"string","description":"24-hour HH:MM, required except for intervals."},
+    "time": {"type":"string","description":"24-hour HH:MM, required for calendar schedules."},
     "days": {"type":"array","items":{"type":"integer","minimum":0,"maximum":6},"description":"Weekly only, Monday 0 through Sunday 6."},
     "day": {"type":"integer","minimum":1,"maximum":31,"description":"Monthly day, clamped to the last day of shorter months."},
     "url": {"type":"string","description":"Public HTTPS RSS or Atom URL, required for feed. Optional for Ollama."},
@@ -33,7 +35,7 @@ TOOLS = [
      "inputSchema":{"type":"object","properties":{},"additionalProperties":False},"annotations":{"readOnlyHint":True}},
     {"name":"preview_schedule","description":"Validate a task and show up to three projected local times without saving.",
      "inputSchema":TASK,"annotations":{"readOnlyHint":True}},
-    {"name":"create_schedule","description":"Save a requested task locally. Reminders start enabled. All other actions require dashboard review and Resume. Exact replays keep the existing state. A separate scheduler must run.",
+    {"name":"create_schedule","description":"Save a requested task locally. Timed reminders start enabled. All other actions require dashboard review and Resume. Exact replays keep the existing state. A separate scheduler must run.",
      "inputSchema":TASK,"annotations":{"destructiveHint":False,"idempotentHint":True,"openWorldHint":False}},
 ]
 VERSIONS = ("2025-11-25","2025-06-18","2025-03-26","2024-11-05")
@@ -56,6 +58,8 @@ def validate(raw):
 
 
 def preview(spec, now=None):
+    if spec["mode"]=="event":
+        return {"times":[],"tz":spec["tz"],"event":spec["event"],"topic":spec.get("topic")}
     after = int(time.time()) if now is None else now
     times = []
     for _ in range(3):
@@ -84,7 +88,7 @@ def use(store, name, args, allow_run=()):
         return preview(spec)
     if name!="create_schedule":
         raise ValueError("Unknown tool.")
-    job = store.add_tasks([spec],enabled=spec["kind"]=="reminder")[0]
+    job = store.add_tasks([spec],enabled=spec["kind"]=="reminder" and spec["mode"]!="event")[0]
     return dict(job,recent_heartbeat=store.health()["recent_heartbeat"],
                 review_required=job["state"]=="paused")
 
@@ -188,22 +192,25 @@ def arguments(sub):
         if op=="add":
             cmd.add_argument("--paused",action="store_true")
     tasks.add_parser("list")
+    tasks.add_parser("emit",help="Queue active tasks matching a named local signal").add_argument("topic")
     run = tasks.add_parser("run",help="Run task IDs now, or run every active task.")
     run.add_argument("ids",nargs="*",type=int,metavar="ID")
     run.add_argument("--all-active",action="store_true",help="Include every active task, including network feeds.")
     run.add_argument("--queue-only",action="store_true",help="Always leave execution to the scheduler or next tick.")
-    tasks.add_parser("cancel",help="Cancel one waiting manual run").add_argument("id",type=int,help="Run ID")
+    tasks.add_parser("cancel",help="Cancel one waiting manual or event run").add_argument("id",type=int,help="Run ID")
     for op in ("pause","resume","delete","history","result"):
         tasks.add_parser(op).add_argument("id",type=int,help="Run ID" if op=="result" else "Task ID")
 
 
 def tasks(store,args):
+    if args.op=="emit":
+        return store.emit(args.topic)
     if args.op=="run":
         if bool(args.ids)==args.all_active:
             raise ValueError("Supply task IDs or --all-active.")
         requests = store.request_runs(None if args.all_active else args.ids,active_only=args.all_active)
         if not args.queue_only:
-            Engine(store).run_requested(requests)
+            Engine(store,args.workers).run_requested(requests)
         return [dict(r,status=store.run(r["id"])["status"]) for r in requests]
     if args.op=="cancel":
         return store.cancel_request(args.id)

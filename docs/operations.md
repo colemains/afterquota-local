@@ -2,9 +2,9 @@
 
 ## Timing and delivery
 
-Each schedule is one normalized record. An immediate SQLite transaction creates a run and advances the timer together. The worker pool defaults to two workers and accepts 1–16 with `--workers`. A partial unique index prevents overlapping runs of one job. Local model requests share a single inference lock to reduce memory pressure. Other jobs can continue when a worker is available. If all workers are busy, a manual request waits in SQLite. Due timers and manual requests are processed in order of their eligibility, favoring the manual request on ties. A task never overlaps itself. Other jobs can still proceed while a model is occupied.
+Each schedule is one normalized record. An immediate SQLite transaction creates a run and advances the timer together. The worker pool defaults to two workers and accepts 1–16 with `--workers`. A partial unique index prevents overlapping runs of one job. Local model requests share a single inference lock to reduce memory pressure. Other jobs can continue when a worker is available. If all workers are busy, a manual request waits in SQLite. The scheduler processes eligible timers, manual requests and event requests in time order, preferring queued requests on ties. A task never overlaps itself. Other jobs can still proceed while a model is occupied.
 
-**Manual runs.** Each task has space for one additional waiting request, including while another copy runs. Repeated submissions during that wait return the existing request ID. Once the earlier request has started, another can be queued. Cancelling a waiting request preserves the timer. Pausing a task cancels its pending manual request and stops future timer runs. A run already in progress finishes normally. Cancel a waiting request or let it finish before editing or deleting its task. The single-task Run now button can intentionally run a paused or finished task without enabling it. Batch runs in the dashboard include active tasks only.
+**Manual runs.** Each task has space for one waiting manual request and a separate waiting event run, including while another copy runs. Repeated submissions during that wait return the existing request ID. Once the earlier request has started, another can be queued. Cancelling a waiting request preserves the timer. Pausing a task cancels both pending requests and stops its automatic triggers. A run already in progress finishes normally. Cancel a waiting request or let it finish before editing or deleting its task. The single-task Run now button can intentionally run a paused or finished task without enabling it. Batch runs in the dashboard include active tasks only.
 
 - Choose once, daily, selected weekdays, monthly, or every 1–525,600 minutes or 1–31,536,000 seconds. Weekday 0 is Monday. Day 31 of a monthly task means the last day of the month. Calendar schedules use IANA zones. Install time zone data with `python -m pip install tzdata` if a zone is missing. UTC is always available.
 - Spring gaps move to the first valid minute that day. Fall repeats use the first occurrence. The list shows next runs in the browser's zone.
@@ -45,13 +45,17 @@ Only manual choices and confirmations count as examples. Correct a match by movi
 
 A portable package can include the folder name for each selected chat. Choose to restore labels during import. Matching names merge, empty folders and auto-file settings stay behind, duplicate documents keep their existing choices and restored examples require confirmation. Keep the entire data directory to preserve every setting.
 
+## Startup on Windows
+
+Run `./scripts/start-at-login.ps1 -Workers 8` from PowerShell in the extracted folder to create a shortcut in your user Startup folder. Omit `-Workers` for two. Remove the shortcut with `./scripts/start-at-login.ps1 -Remove` before changing the configured worker count or installation path. Launching at sign-in does not wake a sleeping computer.
+
 ## Startup on macOS or Linux
 
 Move the source to a permanent location. Test `python3 -m afterquota` there, then stop it. Use the same Python 3.11+ interpreter to preview a per-user launchd agent or systemd service. Check both paths. Use the second line only if you want to create the file. The helper refuses to overwrite an existing file.
 
 ```sh
-python3 scripts/login_service.py
-python3 scripts/login_service.py --save
+python3 scripts/login_service.py --workers 8
+python3 scripts/login_service.py --workers 8 --save
 ```
 
 **macOS**. In a terminal under the same signed-in user, run these commands to start and check the agent.

@@ -44,17 +44,35 @@ def check_url(value):
     return u
 
 
+EVENTS = ("chat", "note", "document", "signal")
+
+
+def signal_name(value):
+    value = string(value, 64, "Signal")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", value):
+        raise ValueError("Start the signal name with a letter or number. Use letters, numbers, dots, dashes or underscores.")
+    return value
+
+
 def normalize(raw):
     if not isinstance(raw, dict):
         raise ValueError("Expected a task specification.")
     kind, mode = raw.get("kind"), raw.get("mode")
-    if kind not in ("search", "reminder", "feed", "ollama") or mode not in ("daily", "weekly", "monthly", "once", "interval"):
+    if kind not in ("search", "reminder", "feed", "ollama") or mode not in ("daily", "weekly", "monthly", "once", "interval", "event"):
         raise ValueError("Choose a valid action and frequency.")
     spec = dict(kind=kind, mode=mode, title=string(raw.get("title"), 120, "Name"),
                 prompt=string(raw.get("prompt", ""), 8000, "Task text", kind == "feed"),
                 tz=string(raw.get("tz", "UTC"), 80, "Time zone"))
     zone(spec["tz"])
-    if mode == "interval":
+    if mode == "event":
+        if kind == "feed" or (kind == "ollama" and raw.get("url")):
+            raise ValueError("Events support reminders, searches and local prompts without a feed.")
+        if raw.get("event") not in EVENTS:
+            raise ValueError("Choose a local event.")
+        spec["event"] = raw["event"]
+        if spec["event"] == "signal":
+            spec["topic"] = signal_name(raw.get("topic"))
+    elif mode == "interval":
         if ("seconds" in raw)==("minutes" in raw):
             raise ValueError("Supply exactly one of minutes or seconds.")
         unit = "seconds" if "seconds" in raw else "minutes"
@@ -97,6 +115,8 @@ def normalize(raw):
 
 def next_due(spec, after, anchor=None):
     """Next UTC second, strictly after the supplied instant. Run once per local wall time."""
+    if spec["mode"] == "event":
+        return None
     if spec["mode"] == "interval":
         step = spec["seconds"] if "seconds" in spec else spec["minutes"] * 60
         base = after if anchor is None else anchor

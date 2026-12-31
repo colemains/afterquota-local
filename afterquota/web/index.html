@@ -17,7 +17,7 @@
 <button data-tab="memory">Memory</button>
 <button data-tab="transfer">Transfer</button>
 <button data-tab="models">Models</button></nav>
-<div class="foot"><b id="worker">Connecting</b><p id="where"></p><small>AfterQuota Local · v0.3</small></div>
+<div class="foot"><b id="worker">Connecting</b><p id="where"></p><small>AfterQuota Local · v0.4</small></div>
 </aside>
 <main>
 <div class="notice" id="demo" hidden>Demo workspace · Changes disappear when the server stops. Model builds in Ollama persist separately.</div>
@@ -27,6 +27,7 @@
 <div class="overview">
 <div class="stats"><div>Active tasks<b id="active">0</b></div><div>Running<b id="running">0</b></div><div>Paused<b id="paused">0</b></div></div>
 <div class="upnext"><div class="cap">● Up next</div><strong id="nextTitle">No active timers</strong><div id="nextTime"></div></div></div>
+<p class="hint" id="queueInfo"></p>
 <div class="bar"><h2>Task list <span id="waiting"></span></h2><div class="row"><select id="filter" aria-label="Filter status"><option value="">All statuses</option><option>Active</option><option>Paused</option><option>Finished</option><option>Queued</option><option>Running</option><option>Error</option></select>
 <input id="find" type="search" aria-label="Find a task" placeholder="Find a task"></div></div>
 <div id="jobs"></div>
@@ -36,7 +37,7 @@
 <button data-template="reminder"><b>Daily reminder</b><span>Leave yourself a note at a set time.</span></button>
 <button data-template="feed"><b>Release watch</b><span>Watch a public feed for new entries.</span></button>
 <button data-template="ollama"><b>Weekly briefing</b><span>Summarize your notes with Ollama.</span></button>
-</div></div><p class="hint" id="queueInfo"></p>
+</div></div>
 <details class="panel"><summary>Keep tasks running or connect another tool</summary>
 <p>Closing the dashboard leaves the scheduler running. Keep the host awake. After a restart, each overdue task runs once. Browser notifications need an open tab.</p>
 <p>Start at sign-in with the optional Windows shortcut script, or use the macOS or Linux instructions in the operations guide. A computer that stays on can host the scheduler.</p>
@@ -114,9 +115,14 @@
 <div id="aiGroup" hidden><label>Installed Ollama model<input id="model" list="modelList"></label><label class="check"><input id="taskMemory" type="checkbox">Include matching documents</label></div>
 <label id="feedGroup" hidden><span id="urlLabel">Feed URL</span><input id="url" type="url" placeholder="https://example.org/feed.xml"><small>Contacts this public HTTPS feed. Use a URL without secrets.</small></label>
 <label><span id="promptLabel">Reminder text</span><textarea id="prompt" rows="4" required maxlength="8000"></textarea></label>
-<div class="row wrap"><label class="grow">Frequency<select id="mode"><option value="daily">Daily</option><option value="weekly">Selected weekdays</option><option value="monthly">Monthly</option><option value="interval">Every N minutes or seconds</option><option value="once">Once</option></select></label>
+<div class="row wrap"><label class="grow">Frequency<select id="mode"><option value="daily">Daily</option><option value="weekly">Selected weekdays</option><option value="monthly">Monthly</option><option value="interval">Every N minutes or seconds</option><option value="once">Once</option><option value="event">On a local event</option></select></label>
 <label class="grow" id="timeGroup">Time<input type="time" id="time"></label><label class="grow" id="minutesGroup" hidden>Every<input type="number" min="1" max="525600" id="minutes"></label>
 <label class="grow" id="unitGroup" hidden>Unit<select id="unit"><option value="minutes">Minutes</option><option value="seconds">Seconds</option></select></label></div>
+<div id="eventGroup" hidden>
+<label>Run when<select id="event"><option value="note">A note is added</option><option value="chat">A chat is saved or imported</option><option value="document">Any new document is added</option><option value="signal">A named signal arrives</option></select></label>
+<label id="topicGroup" hidden>Signal name<input id="topic" maxlength="64" placeholder="backup.done" autocomplete="off"><small>Use an exact name. Send it from Schedules or the command line.</small></label>
+<p class="hint" id="eventHint"></p>
+</div>
 <p class="hint" id="speedHint" hidden>Short intervals can use substantial CPU and power. Each task runs one copy at a time. Automatic feed checks require at least 60 seconds.</p>
 <label id="dayGroup" hidden>Day of month<input id="day" type="number" min="1" max="31" value="1"><small>Use 31 for the last day of every month.</small></label>
 <div class="row wrap" id="days" hidden></div><label id="dateGroup" hidden>Date<input type="date" id="date"></label>
@@ -125,7 +131,7 @@
 <p class="hint" id="editHint"></p><button id="project" type="button">Preview next runs</button><div id="projected" class="hint" role="status"></div><div class="right"><button data-close type="button">Cancel</button><button class="primary">Save task</button></div></form></dialog>
 <dialog id="runPicker">
 <div class="bar"><h2>Run active tasks</h2><button data-close aria-label="Close">×</button></div>
-<p>Choose any active tasks for one extra run. Their next scheduled times stay the same. A busy task can have one request waiting.</p>
+<p>Choose any active tasks for one extra run. Their next scheduled times stay the same. Each task can have one manual run waiting, separate from event runs.</p>
 <div class="row wrap"><button id="pickAll">Select all active</button><button id="pickNone">Clear selection</button></div>
 <div id="runChoices"></div>
 <p class="hint" id="batchSummary" role="status"></p>

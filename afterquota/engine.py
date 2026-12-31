@@ -115,10 +115,16 @@ class Engine:
         try:
             with ownership(self.store.home):
                 self.store.recover()
-                for request in requests:
+                def run_selected(request):
+                    # Claim inside the worker so other requests remain cancellable.
                     ticket = self.store.claim_request(request["id"])
                     if ticket:
                         self.run_one(ticket)
+                futures = [self.pool.submit(run_selected, request) for request in requests]
+                # Keep ownership until all workers finish, even if a write fails.
+                self.pool.shutdown(wait=True)
+                for future in futures:
+                    future.result()
         except WorkspaceBusy:
             pass
         finally:

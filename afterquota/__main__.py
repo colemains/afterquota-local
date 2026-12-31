@@ -40,7 +40,7 @@ def serve(store,args):
         server = Dashboard(Service(engine,args.demo),args.port)
         try:
             engine.start()
-            print(f"AfterQuota Local {__version__}  {server.origin}/\nData: {store.home}\nKeep this process running. Ctrl+C stops it.",flush=True)
+            print(f"AfterQuota Local {__version__}  {server.origin}/\nData: {store.home}\nWorkers: {args.workers} (one local model at a time)\nKeep this process running. Ctrl+C stops it.",flush=True)
             if not args.no_open:
                 threading.Timer(0.5,webbrowser.open,args=(server.origin+"/",)).start()
             signal.signal(signal.SIGTERM,signal.default_int_handler)
@@ -56,7 +56,7 @@ def main():
     parser = argparse.ArgumentParser(prog="python -m afterquota",description="Local scheduling, memory and model profiles")
     parser.add_argument("--home",type=Path,default=Path.home()/".afterquota-local")
     parser.add_argument("--port",type=int,default=8765)
-    parser.add_argument("--workers",type=int,choices=range(1,17),default=2)
+    parser.add_argument("--workers",type=int,choices=range(1,17),help="Parallel jobs (default 2, or 8 for verify)")
     parser.add_argument("--no-open",action="store_true")
     parser.add_argument("--demo",action="store_true",help="Start a temporary example workspace")
     parser.add_argument("--version",action="version",version=__version__)
@@ -74,10 +74,12 @@ def main():
     ask = sub.add_parser("ask")
     ask.add_argument("prompt")
     ask.add_argument("--model")
+    sub.add_parser("verify",help="Check overlapping scheduled searches in a temporary workspace")
     sub.add_parser("status")
     sub.add_parser("models")
     tools.arguments(sub)
     args = parser.parse_args()
+    args.workers = args.workers or (8 if args.cmd=="verify" else 2)
     if not 0<=args.port<=65535:
         parser.error("Invalid port.")
     if os.name!="nt":
@@ -87,6 +89,10 @@ def main():
             parser.error("Run --demo without a subcommand.")
         with tempfile.TemporaryDirectory(prefix="afterquota-demo-") as temp:
             return serve(demo_store(temp),args)
+    if args.cmd=="verify":
+        from .verify import verify
+        print(json.dumps(verify(args.workers),indent=2))
+        return
     if args.cmd=="compile":
         if args.file.stat().st_size>transfer.MAX_JSON:
             raise ValueError("Choose a smaller package.")

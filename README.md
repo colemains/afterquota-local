@@ -11,6 +11,7 @@ AfterQuota Local is a single-user Python app with a browser dashboard, a SQLite 
 | What you want to do | What runs it |
 | --- | --- |
 | Create schedules from other tools | Command-line JSON batches or an MCP client with stdio support |
+| React to a saved chat, note, document or named signal | [Local event rules](docs/scheduling.md#local-events) in the same queue |
 | Organize similar chats | Your folders and a local word matcher trained only by your choices |
 | Set a reminder or schedule a document search | Local timer and SQLite full-text search |
 | Watch a release feed and report new entries | Direct HTTPS request to one RSS or Atom feed |
@@ -19,6 +20,18 @@ AfterQuota Local is a single-user Python app with a browser dashboard, a SQLite 
 | Use selected reference notes outside the app | Named Ollama model profile or downloadable Modelfile |
 
 **There is no fixed limit on enabled schedules.** Two tasks can run simultaneously by default. Configure 1–16 workers. Other due tasks wait in the queue. Local model generation is serialized. Your hardware, available storage and uptime determine throughput. There is no hosted account login, paid API integration, session reuse or subscription change.
+
+## Can I have more than five active at once?
+
+Yes. One local scheduler can manage 12 active timers alongside five existing hosted tasks. You would see 12 here and five in the other app. If all 12 local tasks are due at once and you start eight workers, up to eight distinct tasks can run together. The others wait for capacity. One task never runs two copies at once. Local AI generation uses one model at a time.
+
+| What to do on Windows | Launcher in the extracted folder | What happens |
+| --- | --- | --- |
+| Test the scheduler first | **Verify-Windows.cmd** | Runs eight timed searches with temporary data, prints the overlap count and exits. |
+| Run your real schedules | **Start-Windows-8.cmd** | Opens the persistent dashboard with eight workers. A new workspace starts empty. |
+| Use fewer resources | **Start-Windows.cmd** | Opens the same workspace with two workers. |
+
+Run only one dashboard per workspace. On any platform, use `python -m afterquota verify` to test and `python -m afterquota --workers 8` to start. The [verification guide](docs/scheduling.md#verify-overlapping-jobs) explains exactly what is measured. Creating a task here does not add an entry to ChatGPT. Your computer must stay awake and the local scheduler must run.
 
 ## Try it in two minutes
 
@@ -49,17 +62,23 @@ For a temporary workspace preloaded with seven sample tasks, stop the normal ser
 - For automatic checks every 5, 10 or 15 minutes, choose **Every N minutes or seconds**. Local reminders, searches and local model prompts can repeat as often as once a second. Automatic public feed checks start at one minute. Check the source's usage policy before setting a high frequency.
 - Run `python -m afterquota tasks list` to find an ID, then `python -m afterquota tasks run 7` to trigger task 7. See the [on-demand guide](docs/scheduling.md#on-demand-runs) for batch runs and opt-in AI client access.
 
-**Existing installations.** Stop the previous scheduler, back up the private data directory, then launch this version from its extracted folder. Repoint any existing startup service to the new installation. Keep all clients on the same version. Older versions cannot schedule second-based intervals or process waiting requests.
+**Existing installations.** Stop the previous scheduler, back up the private data directory, then launch this version from its extracted folder. Repoint any existing startup service to the new installation. Keep all clients on the same version. Version 0.4 updates the waiting queue on first use. Avoid opening an upgraded workspace with an older version. To roll back, restore your pre-upgrade copy.
 
 ## Create schedules from any of three entry points
 
 | Entry point | How to start |
 | --- | --- |
-| Dashboard | Choose **New task** or **Duplicate**. Select once, interval, daily, weekdays or monthly. Use **Preview next runs** to check your time zone. |
+| Dashboard | Choose **New task** or **Duplicate**. Select once, interval, daily, weekdays, monthly or **On a local event**. Use **Preview next runs** to check your time zone. |
 | Terminal or script | Run `python -m afterquota tasks preview examples/schedules.json` and then `python -m afterquota tasks add examples/schedules.json` to create seven active local tasks. |
 | Compatible AI client | Run `python -m afterquota mcp --config` and add the printed entry to a local stdio MCP client. Ask it to preview and create a reminder. |
 
 Keep a scheduler running separately from your AI client. Run `python -m afterquota status` to check the queue. The [scheduling guide](docs/scheduling.md) covers batch creation, manual triggers, a headless timer, history, privacy and client setup.
+
+## Trigger a task on a local event
+
+Choose **New task → Search memory**. Enter search terms such as `release checklist`. Under **Frequency**, select **On a local event → A note is added**. Save it, then add a note containing those terms under **Memory**. Open **Inbox** to see the result. Search covers your workspace. It can return older notes too.
+
+For scripts, use **A named signal arrives** with a name such as `backup.done`. Run `python -m afterquota tasks emit backup.done` after a successful backup. All matching active rules receive a request. [Event rules](docs/scheduling.md#local-events) are local and carry no message body.
 
 ## Organize a chat collection
 
@@ -111,13 +130,13 @@ ollama run atlas-local "What is the first step in the Atlas pilot?"
 
 ## Keep it running
 
-The default is two workers. Example with four workers and no automatic browser launch.
+To start eight workers without opening the browser, run the following command.
 
 ```sh
-python -m afterquota --workers 4 --no-open
+python -m afterquota --workers 8 --no-open
 ```
 
-On Windows, the optional PowerShell script `./scripts/start-at-login.ps1` creates one minimized shortcut for the current user. Run it only after placing the folder in a permanent location. Run `./scripts/start-at-login.ps1 -Remove` to remove the shortcut. This does not start a machine that is off or asleep. For macOS and Linux, preview a startup service with `python3 scripts/login_service.py`. See the [operations guide](docs/operations.md) to install, verify or remove it.
+On Windows, the optional PowerShell command `./scripts/start-at-login.ps1 -Workers 8` creates one minimized shortcut for the current user. Run it only after placing the folder in a permanent location. Run `./scripts/start-at-login.ps1 -Remove` to remove the shortcut. This does not start a machine that is off or asleep. For macOS and Linux, preview a startup service with `python3 scripts/login_service.py --workers 8`. See the [operations guide](docs/operations.md) to install, verify or remove it.
 
 ## Verify the software
 
@@ -125,6 +144,6 @@ On Windows, the optional PowerShell script `./scripts/start-at-login.ps1` create
 python -m unittest discover -s tests -v
 ```
 
-The offline suite covers 250 schedules due together with four workers, competing claims, daylight saving changes, restarts, real CLI and MCP subprocesses, chat filing and correction, import selection, archive parsing, simulated model responses and the dashboard HTTP API. It needs no account or model. Browser and live model checks are separate. See [operations and limitations](docs/operations.md) and [security and privacy](SECURITY.md).
+The offline suite checks 8 and 16 overlapping scheduled searches, 250 schedules due together with four workers, local event rules, competing claims, daylight saving changes, restarts, real CLI and MCP subprocesses, chat filing and correction, import selection, archive parsing, simulated model responses and the dashboard HTTP API. It needs no account or model. Browser and live model checks are separate. See [operations and limitations](docs/operations.md) and [security and privacy](SECURITY.md).
 
 [MIT license](LICENSE) for the code. Model licenses and ownership of imported material remain separate. This independent project is unaffiliated with OpenAI, Anthropic or Ollama.

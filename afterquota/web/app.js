@@ -43,6 +43,7 @@ function download(data,name){
 }
 function stamp(sec){return sec?new Date(sec*1000).toLocaleString([],{month:'short',day:'numeric',hour:'numeric',minute:'2-digit',second:'2-digit'}):'—';}
 function cadence(s){
+  if(s.mode==='event')return {chat:'On new chat',note:'On new note',document:'On any new document',signal:'On signal · '+s.topic}[s.event];
   if(s.mode==='interval'&&s.seconds)return 'Every '+s.seconds+' sec';
   if(s.mode==='interval')return 'Every '+(s.minutes%60===0?s.minutes/60+' hr':s.minutes+' min');
   return (s.mode==='daily'?'Daily':s.mode==='monthly'?(s.day===31?'Last day of month':'Monthly · day '+s.day):s.mode==='weekly'?s.days.map(d=>days[d]).join(', '):s.date)+' · '+s.time+' '+s.tz;
@@ -68,18 +69,21 @@ function go(next){
 for(const b of all('[data-tab],[data-go]'))b.onclick=()=>go(b.dataset.tab||b.dataset.go);
 function renderJobs(){
   const jobs=state.jobs,next=jobs.find(j=>j.due);
-  $('active').textContent=jobs.filter(j=>j.state==='active').length;
+  const active=jobs.filter(j=>j.state==='active'),events=active.filter(j=>j.spec.mode==='event').length;
+  $('active').textContent=active.length;
   $('paused').textContent=jobs.filter(j=>j.state==='paused').length;
   $('running').textContent=jobs.filter(j=>j.running_id).length;
   $('runActive').hidden=!jobs.some(j=>j.state==='active');
   $('nextTitle').textContent=next?next.spec.title:'No active timers';
-  $('nextTime').textContent=next?(next.due<=state.now?'Due now':stamp(next.due)+' · '+localZone):'Create or resume a task to begin.';
-  const waiting=jobs.filter(j=>j.due&&j.due<=state.now&&!j.running_id).length,queued=jobs.filter(j=>j.queued_id).length;
+  $('nextTime').textContent=next?(next.due<=state.now?'Due now':stamp(next.due)+' · '+localZone):events?'Listening for local events.':'Create or resume a task to begin.';
+  const waiting=jobs.filter(j=>j.due&&j.due<=state.now&&!j.running_id).length,queued=jobs.filter(j=>j.queued_id).length+jobs.filter(j=>j.event_id).length;
   $('waiting').textContent=[waiting?waiting+' due now':'',queued?queued+' queued':''].filter(Boolean).join(' · ');
-  $('queueInfo').textContent='No limit on enabled schedules. Up to '+state.workers+' tasks run together. Extra tasks wait in the queue. Times shown in '+localZone+'.';
+  $('queueInfo').textContent=(active.length-events)+' active timer'+(active.length-events===1?'':'s')+
+    ' · '+events+' event rule'+(events===1?'':'s')+' · '+state.workers+' worker'+(state.workers===1?'':'s')+
+    '. Extra jobs wait. Local AI runs one at a time. Times in '+localZone+'.';
   const query=$('find').value.trim().toLowerCase(),filter=$('filter').value.toLowerCase();
   const list=$('jobs');list.replaceChildren();
-  const matching=jobs.filter(j=>(!filter||filter===j.state||(filter==='error'&&j.last==='error')||(filter==='queued'&&j.queued_id)||(filter==='running'&&j.running_id))&&j.spec.title.toLowerCase().includes(query));
+  const matching=jobs.filter(j=>(!filter||filter===j.state||(filter==='error'&&j.last==='error')||(filter==='queued'&&(j.queued_id||j.event_id))||(filter==='running'&&j.running_id))&&j.spec.title.toLowerCase().includes(query));
   jobPage=Math.min(jobPage,Math.max(0,Math.ceil(matching.length/50)-1));
   $('taskPages').hidden=matching.length<=50;
   $('jobPage').textContent=(jobPage+1)+' / '+Math.ceil(matching.length/50);
@@ -87,8 +91,9 @@ function renderJobs(){
   for(const j of matching.slice(jobPage*50,jobPage*50+50)){
     const s=j.spec;
     const main=box('grow',el('strong','',s.title),el('div','sub',names[s.kind]+' · '+cadence(s)));
-    main.append(el('div','sub',j.due?'Next · '+stamp(j.due):'No upcoming run'));
+    main.append(el('div','sub',j.due?'Next · '+stamp(j.due):s.mode==='event'&&j.state==='active'?'Listening for events':'No upcoming run'));
     if(j.queued_id)main.append(el('div','match','Request #'+j.queued_id+(j.running_id?' waiting for this run to finish':' waiting for a worker')));
+    if(j.event_id)main.append(el('div','match','Event run #'+j.event_id+' waiting'));
     const ops=box('tools');
     function add(label,fn,cls=''){
       const b=button(label,fn,cls);b.setAttribute('aria-label',label+' · '+s.title);ops.append(b);
@@ -97,12 +102,21 @@ function renderJobs(){
       await api('cancel-run',{id:j.queued_id});await refresh(true);toast('Waiting request cancelled. Timer unchanged.');
     });
     else add('Run now',()=>act(j,'run'),'trigger');
+    if(j.event_id)add('Cancel event run',async()=>{
+      await api('cancel-run',{id:j.event_id});await refresh(true);toast('Waiting event run cancelled.');
+    });
+    if(s.event==='signal'&&j.state==='active')add('Send signal',async()=>{
+      if(!confirm('Send "'+s.topic+'" to all active tasks listening for this signal?'))return;
+      const tickets=await api('signal',{topic:s.topic});
+      toast(tickets.length+' matched · '+tickets.filter(t=>t.created).length+' newly queued.');
+      await refresh(true);
+    });
     if(j.state!=='finished')add(j.state==='active'?'Pause':'Resume',()=>act(j,j.state==='active'?'pause':'resume'));
     add('Edit',()=>edit(j));
     add('Duplicate',()=>edit(null,{...s,title:(s.title+' · copy').slice(0,120)}));
     if(j.last_id)add('History',()=>historyFor(j.id));
     add('Delete',()=>act(j,'delete'),'danger');
-    const status=j.running_id?'running':j.queued_id?'queued':['error','interrupted'].includes(j.last)?j.last:j.state;
+    const status=j.running_id?'running':(j.queued_id||j.event_id)?'queued':['error','interrupted'].includes(j.last)?j.last:j.state;
     list.append(box('item task',main,pill(status),ops));
   }
   if(!list.children.length)list.append(jobs.length?empty('No matching tasks','Try another name or status.'):empty('Your queue is empty','Choose a template, create a task or import a workspace.'));
@@ -112,7 +126,7 @@ async function act(j,action){
   if(action==='delete'&&!confirm('Delete this task, its results and feed history?'))return;
   const result=await api('action',{id:j.id,action});
   if(action==='run')toast('Run #'+result.id+(result.created?' accepted. Timer unchanged.':' already queued.'));
-  if(action==='pause'&&j.queued_id)toast('Paused and cancelled the waiting request.');
+  if(action==='pause'&&(j.queued_id||j.event_id))toast('Paused and cancelled waiting runs.');
   await refresh(true);
 }
 function batchSummary(){
@@ -216,12 +230,19 @@ function checkbox(label,value){
 days.forEach((d,i)=>$('days').append(checkbox(d,i)));
 function fields(){
   const k=$('kind').value,m=$('mode').value;
+  const event=m==='event',signal=event&&$('event').value==='signal';
+  $('eventGroup').hidden=!event;
+  $('topicGroup').hidden=!signal;$('topic').disabled=!signal;$('topic').required=signal;
+  $('eventHint').textContent=k==='feed'?'Choose a reminder, memory search or local prompt. Feed checks need a timer.':
+    (signal?'This signal carries no text. ':'New saves and imports trigger once per batch. Duplicate documents are skipped. ')+
+    'The task uses its saved instructions. New events share one waiting run.';
+  $('project').textContent=event?'Preview trigger':'Preview next runs';
   $('aiGroup').hidden=k!=='ollama';$('model').required=k==='ollama';
-  $('feedGroup').hidden=!['feed','ollama'].includes(k);$('url').required=k==='feed';$('url').disabled=$('feedGroup').hidden;
+  $('feedGroup').hidden=event||!['feed','ollama'].includes(k);$('url').required=k==='feed'&&!event;$('url').disabled=$('feedGroup').hidden;
   $('urlLabel').textContent=k==='feed'?'Feed URL':'Optional feed · generate only on new entries';
   $('promptLabel').textContent={reminder:'Reminder text',feed:'Keywords, separated by commas · optional',search:'Search terms',ollama:'Prompt'}[k];
   $('prompt').required=k!=='feed';$('days').hidden=m!=='weekly';
-  for(const [name,on] of [['day',m==='monthly'],['date',m==='once'],['time',m!=='interval'],['minutes',m==='interval']]){
+  for(const [name,on] of [['day',m==='monthly'],['date',m==='once'],['time',m!=='interval'&&!event],['minutes',m==='interval']]){
     $(name+'Group').hidden=!on;$(name).required=on;$(name).disabled=!on;
   }
   $('unitGroup').hidden=m!=='interval';
@@ -230,11 +251,11 @@ function fields(){
   $('editHint').textContent=(editing?'Saving recalculates the next run. Changes reset feed tracking. ':'')+
     (k==='feed'?'First run includes existing matches. Later runs report new items.':'Results appear in Inbox.');
 }
-$('kind').onchange=$('mode').onchange=$('unit').onchange=fields;
+$('event').onchange=$('kind').onchange=$('mode').onchange=$('unit').onchange=fields;
 function edit(job=null,preset={}){
   editing=job?.id??null;const s=job?.spec||preset;
   $('editTitle').textContent=job?'Edit task':'New task';
-  for(const [k,v] of Object.entries({title:'',prompt:'',kind:'reminder',mode:'daily',url:'',model:models[0]||'qwen3:4b',day:1,minutes:60,time:'09:00',date:''}))$(k).value=s[k]??v;
+  for(const [k,v] of Object.entries({title:'',prompt:'',kind:'reminder',mode:'daily',event:'note',topic:'',url:'',model:models[0]||'qwen3:4b',day:1,minutes:60,time:'09:00',date:''}))$(k).value=s[k]??v;
   $('unit').value=s.seconds?'seconds':'minutes';
   if(s.seconds)$('minutes').value=s.seconds;
   $('tz').value=s.tz||localZone;if(!$('tz').value)$('tz').value='UTC';
@@ -252,12 +273,18 @@ for(const b of all('[data-template]'))b.onclick=()=>edit(null,templates[b.datase
 function taskSpec(){
   const spec=Object.fromEntries(['title','prompt','kind','mode','time','date','tz','model','url'].map(k=>[k,$(k).value]));
   spec.days=all('#days input:checked').map(b=>Number(b.value));spec[$('unit').value]=Number($('minutes').value);spec.memory=$('taskMemory').checked;
+  if(spec.mode==='event'){
+    spec.event=$('event').value;
+    if(spec.event==='signal')spec.topic=$('topic').value.trim();
+    delete spec.url;
+  }
   spec.day=Number($('day').value);return spec;
 }
 $('editForm').oninput=()=>{$('projected').textContent='';};
 click('project',async()=>{
   const spec=taskSpec(),result=await api('schedule-preview',{spec});
-  if(JSON.stringify(spec)===JSON.stringify(taskSpec()))$('projected').textContent=result.tz+' · '+result.times.map(x=>x.slice(0,19).replace('T',' ')).join(' · ');
+  if(JSON.stringify(spec)!==JSON.stringify(taskSpec()))return;
+  $('projected').textContent=result.event?cadence(spec)+' · No timer':result.tz+' · '+result.times.map(x=>x.slice(0,19).replace('T',' ')).join(' · ');
 });
 $('editForm').onsubmit=handle(async()=>{
   await api('save',{spec:taskSpec(),id:editing,enabled:$('enabled').checked});
