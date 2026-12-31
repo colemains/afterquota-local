@@ -55,10 +55,19 @@ def normalize(raw):
                 tz=string(raw.get("tz", "UTC"), 80, "Time zone"))
     zone(spec["tz"])
     if mode == "interval":
-        minutes = raw.get("minutes")
-        if type(minutes) is not int or not 1 <= minutes <= 525600:
-            raise ValueError("Choose a whole interval from 1 to 525,600 minutes.")
-        spec["minutes"] = minutes
+        if ("seconds" in raw)==("minutes" in raw):
+            raise ValueError("Supply exactly one of minutes or seconds.")
+        unit = "seconds" if "seconds" in raw else "minutes"
+        value = raw[unit]
+        maximum = 31536000 if unit=="seconds" else 525600
+        if type(value) is not int or not 1 <= value <= maximum:
+            raise ValueError(f"Choose a whole interval from 1 to {maximum:,} {unit}.")
+        if unit=="seconds" and value<60 and (kind=="feed" or (kind=="ollama" and raw.get("url"))):
+            raise ValueError("Use at least 60 seconds between automatic public feed checks.")
+        if unit=="seconds" and value%60==0:
+            spec["minutes"] = value//60
+        else:
+            spec[unit] = value
     else:
         clock = string(raw.get("time"), 5, "Time")
         if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", clock):
@@ -89,7 +98,7 @@ def normalize(raw):
 def next_due(spec, after, anchor=None):
     """Next UTC second, strictly after the supplied instant. Run once per local wall time."""
     if spec["mode"] == "interval":
-        step = spec["minutes"] * 60
+        step = spec["seconds"] if "seconds" in spec else spec["minutes"] * 60
         base = after if anchor is None else anchor
         return int(base + ((after - base) // step + 1) * step)
     tz = zone(spec["tz"])

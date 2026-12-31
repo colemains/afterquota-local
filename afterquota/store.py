@@ -22,6 +22,8 @@ CREATE TABLE IF NOT EXISTS runs(
  title TEXT,kind TEXT,cause TEXT,scheduled INTEGER,started INTEGER,ended INTEGER,status TEXT,result TEXT DEFAULT '');
 CREATE UNIQUE INDEX IF NOT EXISTS one_run ON runs(job) WHERE status='running';
 CREATE INDEX IF NOT EXISTS history ON runs(job,id DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS one_queued ON runs(job) WHERE status='queued';
+CREATE INDEX IF NOT EXISTS waiting_runs ON runs(scheduled,id) WHERE status='queued';
 CREATE TABLE IF NOT EXISTS seen(job INTEGER REFERENCES jobs(id) ON DELETE CASCADE,item TEXT,PRIMARY KEY(job,item));
 CREATE TABLE IF NOT EXISTS docs(id INTEGER PRIMARY KEY AUTOINCREMENT,fingerprint TEXT UNIQUE,title TEXT,body TEXT,origin TEXT);
 CREATE VIRTUAL TABLE IF NOT EXISTS passages USING fts5(
@@ -178,8 +180,40 @@ class Store:
             tick = int(row[0]) if row else 0
             counts = dict(db.execute("SELECT state,count(*) FROM jobs GROUP BY state"))
             due = db.execute("SELECT count(*) FROM jobs WHERE state='active' AND due<=?",(now,)).fetchone()[0]
-            return dict(tasks=sum(counts.values()),active=counts.get("active",0),paused=counts.get("paused",0),
+            pending = db.execute("SELECT count(*) FROM runs WHERE status='queued'").fetchone()[0]
+            return dict(queued=pending,tasks=sum(counts.values()),active=counts.get("active",0),paused=counts.get("paused",0),
                         due=due,recent_heartbeat=bool(tick and 0<=now-tick<30),last_tick=tick or None)
+
+    def request_runs(self, jobs, active_only=False, now=None):
+        """Accept a batch atomically. One pending manual request per job survives restart."""
+        now = int(time.time()) if now is None else now
+        with self.db(True) as db:
+            if jobs is None:
+                jobs = [r[0] for r in db.execute("SELECT id FROM jobs WHERE state='active' ORDER BY id")]
+            if not isinstance(jobs,list) or not jobs or any(type(j) is not int or not 0<j<2**63 for j in jobs):
+                raise ValueError("Select at least one valid task.")
+            requests = []
+            for job in dict.fromkeys(jobs):
+                row = db.execute("SELECT state,spec FROM jobs WHERE id=?",(job,)).fetchone()
+                if not row or (active_only and row["state"]!="active"):
+                    raise ValueError("A selected task is unavailable. Refresh the task list.")
+                queued = db.execute("SELECT id FROM runs WHERE job=? AND status='queued'",(job,)).fetchone()
+                if queued:
+                    rid = queued[0]
+                else:
+                    spec = json.loads(row["spec"])
+                    rid = db.execute("""INSERT INTO runs(job,title,kind,cause,scheduled,status)
+                       VALUES(?,?,?,'manual',?,'queued')""",(job,spec["title"],spec["kind"],now)).lastrowid
+                requests.append(dict(job=job,id=rid,created=not bool(queued)))
+            return requests
+
+    def cancel_request(self, rid):
+        with self.db(True) as db:
+            changed = db.execute("""UPDATE runs SET status='cancelled',ended=?,result='Cancelled before starting.'
+                                WHERE id=? AND status='queued'""",(int(time.time()),rid))
+            if not changed.rowcount:
+                raise ValueError("Request no longer waiting. Check its status in Inbox.")
+            return {"id":rid,"status":"cancelled"}
 
     def history(self, job):
         with self.db() as db:
@@ -195,15 +229,21 @@ class Store:
             raise ValueError("Task not found.")
         if db.execute("SELECT 1 FROM runs WHERE job=? AND status='running'",(job,)).fetchone():
             raise ValueError("Task is running. Wait for it to finish.")
+        if db.execute("SELECT 1 FROM runs WHERE job=? AND status='queued'",(job,)).fetchone():
+            raise ValueError("Cancel the waiting run first or wait for it to finish.")
         return row
 
     def action(self, job, action):
         with self.db(True) as db:
+            if action=="pause":
+                if not db.execute("UPDATE jobs SET state='paused',due=NULL WHERE id=?",(job,)).rowcount:
+                    raise ValueError("Task not found.")
+                db.execute("""UPDATE runs SET status='cancelled',ended=?,result='Cancelled when paused.'
+                              WHERE job=? AND status='queued'""",(int(time.time()),job))
+                return
             row = self.idle(db,job)
             if action == "delete":
                 db.execute("DELETE FROM jobs WHERE id=?", (job,))
-            elif action == "pause":
-                db.execute("UPDATE jobs SET state='paused',due=NULL WHERE id=?",(job,))
             elif action == "resume":
                 if row["state"]=="active":
                     return
@@ -218,7 +258,10 @@ class Store:
         with self.db() as db:
             db.execute("BEGIN")
             jobs = []
-            for r in db.execute("""SELECT j.*,r.status last,r.ended,r.id last_id FROM jobs j
+            for r in db.execute("""SELECT j.*,r.status last,r.ended,r.id last_id,
+                q.id queued_id,b.id running_id FROM jobs j
+                LEFT JOIN runs q ON q.job=j.id AND q.status='queued'
+                LEFT JOIN runs b ON b.job=j.id AND b.status='running'
                 LEFT JOIN runs r ON r.id=(SELECT id FROM runs WHERE job=j.id ORDER BY id DESC LIMIT 1)
                 ORDER BY j.due IS NULL,j.due,j.id"""):
                 jobs.append(dict(dict(r),spec=json.loads(r["spec"])))
@@ -240,15 +283,40 @@ class Store:
             db.execute("UPDATE runs SET status='interrupted',ended=?,result='Interrupted. Run again manually.' WHERE status='running'",
                        (int(time.time()),))
 
+    @staticmethod
+    def start_waiting(db, row, now):
+        db.execute("UPDATE runs SET status='running',started=? WHERE id=?",(now,row["rid"]))
+        return row["rid"],row["id"],json.loads(row["spec"])
+
+    def claim_request(self,rid):
+        """Single command-line run without starting a daemon or claiming unrelated timers."""
+        with self.db(True) as db:
+            row = db.execute("""SELECT j.id,j.spec,q.id rid FROM runs q JOIN jobs j ON j.id=q.job
+                       WHERE q.id=? AND q.status='queued'
+                       AND NOT EXISTS(SELECT 1 FROM runs WHERE job=j.id AND status='running')""",(rid,)).fetchone()
+            if row:
+                return self.start_waiting(db,row,int(time.time()))
+
     def claim(self, job=None, now=None, skip_model=False):
-        now = int(time.time()) if now is None else now
+        wall = int(time.time())
+        now = wall if now is None else now
         with self.db(True) as db:
             if job is None:
-                rows = db.execute("""SELECT * FROM jobs j WHERE due<=? AND state='active' AND
-                     NOT EXISTS (SELECT 1 FROM runs WHERE job=j.id AND status='running') ORDER BY due,id""",(now,))
+                # A manual request never consumes the timer. Serve the oldest eligible
+                # work first, including an overdue timer on a manually requested job.
+                rows = db.execute("""SELECT j.id,j.spec,j.due,q.id rid,q.scheduled ready,0 priority
+                     FROM runs q JOIN jobs j ON j.id=q.job
+                     WHERE q.status='queued' AND q.scheduled<=? AND
+                     NOT EXISTS (SELECT 1 FROM runs WHERE job=j.id AND status='running')
+                     UNION ALL SELECT j.id,j.spec,j.due,NULL,j.due,1 FROM jobs j
+                     WHERE j.due<=? AND j.state='active' AND
+                     NOT EXISTS (SELECT 1 FROM runs WHERE job=j.id AND status='running')
+                     ORDER BY ready,priority,id""",(now,now))
                 row = next((r for r in rows if not skip_model or json.loads(r["spec"])["kind"]!="ollama"),None)
                 if row is None:
                     return None
+                if row["rid"] is not None:
+                    return self.start_waiting(db,row,wall)
                 spec = json.loads(row["spec"])
                 due = next_due(spec,now,row["due"])
                 db.execute("UPDATE jobs SET due=?,state=? WHERE id=?",(due,"active" if due else "finished",row["id"]))
@@ -271,8 +339,10 @@ class Store:
                        (status,result[:60000],int(time.time()),rid,job))
             db.executemany("INSERT OR IGNORE INTO seen VALUES(?,?)",((job,item) for item in seen))
             db.execute("DELETE FROM seen WHERE job=? AND rowid NOT IN (SELECT rowid FROM seen WHERE job=? ORDER BY rowid DESC LIMIT 2000)",(job,job))
-            db.execute("DELETE FROM runs WHERE job=? AND id NOT IN (SELECT id FROM runs WHERE job=? ORDER BY id DESC LIMIT 100)",(job,job))
+            db.execute("""DELETE FROM runs WHERE job=? AND status NOT IN ('queued','running')
+                       AND id NOT IN (SELECT id FROM runs WHERE job=? AND status NOT IN ('queued','running')
+                           ORDER BY id DESC LIMIT 100)""",(job,job))
 
     def clear_runs(self):
         with self.db(True) as db:
-            db.execute("DELETE FROM runs WHERE status!='running'")
+            db.execute("DELETE FROM runs WHERE status NOT IN ('running','queued')")

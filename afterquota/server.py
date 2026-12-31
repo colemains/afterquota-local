@@ -107,10 +107,17 @@ class Service:
         if route=="save":
             job = ident(p["id"]) if p.get("id") is not None else None
             return {"id":db.save(p.get("spec"),p.get("enabled") is True,job)}
+        if route=="run-active":
+            jobs = p.get("jobs")
+            if not isinstance(jobs,list):
+                raise ValueError("Select active tasks.")
+            return self.engine.request(jobs,active_only=True)
+        if route=="cancel-run":
+            return db.cancel_request(ident(p.get("id")))
         if route=="action":
             job = ident(p.get("id"))
             if p.get("action")=="run":
-                return {"id":self.engine.dispatch(job)}
+                return self.engine.request([job])[0]
             db.action(job,p.get("action"))
         elif route=="result":
             return db.run(ident(p.get("id")))

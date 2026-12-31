@@ -9,6 +9,10 @@ from . import model, sources
 from .schedule import zone
 
 
+class WorkspaceBusy(ValueError):
+    pass
+
+
 @contextmanager
 def ownership(home):
     with (home/"scheduler.lock").open("a+b") as stream:
@@ -24,7 +28,7 @@ def ownership(home):
                 import fcntl
                 fcntl.flock(stream,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except OSError:
-            raise ValueError("Cannot lock workspace. Another scheduler may be running.") from None
+            raise WorkspaceBusy("Cannot lock workspace. Another scheduler may be running.") from None
         yield
 
 
@@ -96,6 +100,29 @@ class Engine:
         except Exception as e:
             result,seen,status = f"{type(e).__name__}. Check the local model or feed availability.",(),"error"
         self.store.finish(rid,job,status,result,seen)
+
+    def request(self,jobs,active_only=False):
+        if self.stop.is_set():
+            raise ValueError("Shutting down.")
+        requests = self.store.request_runs(jobs,active_only)
+        self.wake.set()
+        # Start immediately when there is capacity, even without a polling thread.
+        self.dispatch()
+        return requests
+
+    def run_requested(self,requests):
+        """A second process only queues work. An idle workspace can run it inline."""
+        try:
+            with ownership(self.store.home):
+                self.store.recover()
+                for request in requests:
+                    ticket = self.store.claim_request(request["id"])
+                    if ticket:
+                        self.run_one(ticket)
+        except WorkspaceBusy:
+            pass
+        finally:
+            self.close()
 
     def dispatch(self,job=None,now=None):
         with self.gate:
