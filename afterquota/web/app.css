@@ -132,3 +132,14 @@ aside{overflow:auto}
  .chatRow select{width:100%}
  #chatQuery{width:100%}
 }
+
+.trigger{color:var(--pine);background:#e9f5e8;border-color:#c1dfc5}
+.trigger:hover{background:#d6edd8}
+.queued{background:#fff0d9;color:#784814}
+.cancelled{background:#f0f1ee;color:#59655e}
+#runPicker .bar{margin-top:0}
+#runChoices{margin-top:16px;max-height:42vh;overflow:auto}
+#runChoices>.row{border-bottom:1px solid var(--rule);padding:6px 2px}
+#runChoices>.row .grow{flex-basis:50%}
+#runChoices .sub{overflow-wrap:anywhere}
+#runSelected:disabled{cursor:default}

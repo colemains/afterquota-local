@@ -4,7 +4,7 @@ const all=sel=>[...document.querySelectorAll(sel)];
 const localZone=Intl.DateTimeFormat().resolvedOptions().timeZone;
 const token=document.querySelector('meta[name=token]').content;
 const names={reminder:'Reminder',search:'Memory search',feed:'Feed watch',ollama:'Local AI'};
-const statuses={active:'Active',paused:'Paused',finished:'Finished',ok:'Done',quiet:'No changes',error:'Error',running:'Running',interrupted:'Interrupted'};
+const statuses={queued:'Queued',cancelled:'Cancelled',active:'Active',paused:'Paused',finished:'Finished',ok:'Done',quiet:'No changes',error:'Error',running:'Running',interrupted:'Interrupted'};
 const days=['Mon','Tue','Wed','Thu','Fri','Sat','Sun'];
 let state,tab='schedule',editing=null,preview=null,models=[],turns=[],timer,lastRuns,requestId=0;
 let jobPage=0,chatPage=0,scope='all',collection,renameId,chatRequest=0,savedTurns=[];
@@ -41,8 +41,9 @@ function download(data,name){
   const a=el('a');a.href=URL.createObjectURL(data);a.download=name;document.body.append(a);a.click();a.remove();
   setTimeout(()=>URL.revokeObjectURL(a.href),5000);
 }
-function stamp(sec){return sec?new Date(sec*1000).toLocaleString([],{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}):'—';}
+function stamp(sec){return sec?new Date(sec*1000).toLocaleString([],{month:'short',day:'numeric',hour:'numeric',minute:'2-digit',second:'2-digit'}):'—';}
 function cadence(s){
+  if(s.mode==='interval'&&s.seconds)return 'Every '+s.seconds+' sec';
   if(s.mode==='interval')return 'Every '+(s.minutes%60===0?s.minutes/60+' hr':s.minutes+' min');
   return (s.mode==='daily'?'Daily':s.mode==='monthly'?(s.day===31?'Last day of month':'Monthly · day '+s.day):s.mode==='weekly'?s.days.map(d=>days[d]).join(', '):s.date)+' · '+s.time+' '+s.tz;
 }
@@ -69,15 +70,16 @@ function renderJobs(){
   const jobs=state.jobs,next=jobs.find(j=>j.due);
   $('active').textContent=jobs.filter(j=>j.state==='active').length;
   $('paused').textContent=jobs.filter(j=>j.state==='paused').length;
-  $('running').textContent=jobs.filter(j=>j.last==='running').length;
+  $('running').textContent=jobs.filter(j=>j.running_id).length;
+  $('runActive').hidden=!jobs.some(j=>j.state==='active');
   $('nextTitle').textContent=next?next.spec.title:'No active timers';
   $('nextTime').textContent=next?(next.due<=state.now?'Due now':stamp(next.due)+' · '+localZone):'Create or resume a task to begin.';
-  const waiting=jobs.filter(j=>j.due&&j.due<=state.now&&j.last!=='running').length;
-  $('waiting').textContent=waiting?waiting+' due now':'';
+  const waiting=jobs.filter(j=>j.due&&j.due<=state.now&&!j.running_id).length,queued=jobs.filter(j=>j.queued_id).length;
+  $('waiting').textContent=[waiting?waiting+' due now':'',queued?queued+' queued':''].filter(Boolean).join(' · ');
   $('queueInfo').textContent='No limit on enabled schedules. Up to '+state.workers+' tasks run together. Extra tasks wait in the queue. Times shown in '+localZone+'.';
   const query=$('find').value.trim().toLowerCase(),filter=$('filter').value.toLowerCase();
   const list=$('jobs');list.replaceChildren();
-  const matching=jobs.filter(j=>(!filter||filter===j.state||(filter==='error'&&j.last==='error'))&&j.spec.title.toLowerCase().includes(query));
+  const matching=jobs.filter(j=>(!filter||filter===j.state||(filter==='error'&&j.last==='error')||(filter==='queued'&&j.queued_id)||(filter==='running'&&j.running_id))&&j.spec.title.toLowerCase().includes(query));
   jobPage=Math.min(jobPage,Math.max(0,Math.ceil(matching.length/50)-1));
   $('taskPages').hidden=matching.length<=50;
   $('jobPage').textContent=(jobPage+1)+' / '+Math.ceil(matching.length/50);
@@ -86,17 +88,21 @@ function renderJobs(){
     const s=j.spec;
     const main=box('grow',el('strong','',s.title),el('div','sub',names[s.kind]+' · '+cadence(s)));
     main.append(el('div','sub',j.due?'Next · '+stamp(j.due):'No upcoming run'));
+    if(j.queued_id)main.append(el('div','match','Request #'+j.queued_id+(j.running_id?' waiting for this run to finish':' waiting for a worker')));
     const ops=box('tools');
     function add(label,fn,cls=''){
       const b=button(label,fn,cls);b.setAttribute('aria-label',label+' · '+s.title);ops.append(b);
     }
-    add('Run now',()=>act(j,'run'));
+    if(j.queued_id)add('Cancel queued',async()=>{
+      await api('cancel-run',{id:j.queued_id});await refresh(true);toast('Waiting request cancelled. Timer unchanged.');
+    });
+    else add('Run now',()=>act(j,'run'),'trigger');
     if(j.state!=='finished')add(j.state==='active'?'Pause':'Resume',()=>act(j,j.state==='active'?'pause':'resume'));
     add('Edit',()=>edit(j));
     add('Duplicate',()=>edit(null,{...s,title:(s.title+' · copy').slice(0,120)}));
     if(j.last_id)add('History',()=>historyFor(j.id));
     add('Delete',()=>act(j,'delete'),'danger');
-    const status=['error','running','interrupted'].includes(j.last)?j.last:j.state;
+    const status=j.running_id?'running':j.queued_id?'queued':['error','interrupted'].includes(j.last)?j.last:j.state;
     list.append(box('item task',main,pill(status),ops));
   }
   if(!list.children.length)list.append(jobs.length?empty('No matching tasks','Try another name or status.'):empty('Your queue is empty','Choose a template, create a task or import a workspace.'));
@@ -104,22 +110,49 @@ function renderJobs(){
 }
 async function act(j,action){
   if(action==='delete'&&!confirm('Delete this task, its results and feed history?'))return;
-  await api('action',{id:j.id,action});
-  if(action==='run')toast('Started. Results appear in Inbox.');
+  const result=await api('action',{id:j.id,action});
+  if(action==='run')toast('Run #'+result.id+(result.created?' accepted. Timer unchanged.':' already queued.'));
+  if(action==='pause'&&j.queued_id)toast('Paused and cancelled the waiting request.');
   await refresh(true);
 }
+function batchSummary(){
+  const selected=all('#runChoices input:checked'),feeds=selected.filter(x=>x.dataset.feed==='yes').length;
+  $('batchSummary').textContent=selected.length+' selected · '+feeds+' will check a public feed.';
+  $('runSelected').disabled=!selected.length;
+}
+click('runActive',()=>{
+  const host=$('runChoices');host.replaceChildren();
+  for(const j of state.jobs.filter(x=>x.state==='active')){
+    const choice=checkbox(j.spec.title,j.id),input=choice.querySelector('input');
+    input.dataset.feed=j.spec.url?'yes':'no';input.onchange=batchSummary;
+    input.checked=!j.queued_id;input.disabled=!!j.queued_id;
+    const info=[names[j.spec.kind],j.spec.url?j.spec.url.split('/')[2]:'',j.queued_id?'Already queued':j.running_id?'Running':''].filter(Boolean);
+    host.append(box('row wrap',choice,el('span','sub',info.join(' · '))));
+  }
+  batchSummary();$('runPicker').showModal();
+});
+function pick(active){for(const b of all('#runChoices input:not(:disabled)'))b.checked=active;batchSummary();}
+click('pickAll',()=>pick(true));click('pickNone',()=>pick(false));
+click('runSelected',busy('runSelected',async()=>{
+  const jobs=all('#runChoices input:checked').map(b=>Number(b.value));
+  const tickets=await api('run-active',{jobs});
+  $('runPicker').close();
+  const created=tickets.filter(t=>t.created).length;
+  toast(created+' extra runs accepted · '+(tickets.length-created)+' already waiting. See Inbox.');
+  await refresh(true);
+}));
 async function historyFor(id){
   const runs=await api('history',{id}),host=$('jobHistory');host.replaceChildren();
   for(const r of runs){
     const b=button('',()=>readRun(r.id),'item');
-    b.append(box('grow',el('strong','',r.title),el('div','sub',stamp(r.started)+' · '+r.cause),el('div','sub summary',r.preview)),pill(r.status));host.append(b);
+    b.append(box('grow',el('strong','',r.title),el('div','sub',stamp(r.started||r.scheduled)+' · '+r.cause),el('div','sub summary',r.preview)),pill(r.status));host.append(b);
   }
   if(!runs.length)host.append(empty('No history','Results have been cleared.'));
   $('history').showModal();
 }
 async function readRun(id){
   const r=await api('result',{id});
-  show(r.title,statuses[r.status]+' · '+r.cause+' · '+stamp(r.started),r.result||'In progress. Reopen when complete.',r.status==='ok');
+  show(r.title,statuses[r.status]+' · '+r.cause+' · '+stamp(r.started||r.scheduled),r.result||(r.status==='queued'?'Waiting to start. Cancel from Schedules.':'In progress. Reopen when complete.'),r.status==='ok');
 }
 click('saveResult',async()=>{
   await api('note',{title:$('detailTitle').textContent,body:$('detailText').textContent});
@@ -130,7 +163,7 @@ function renderRuns(){
   for(const r of state.runs){
     if($('runFilter').value&&r.status!==$('runFilter').value)continue;
     const b=button('',()=>readRun(r.id),'item');b.setAttribute('aria-label',r.title);
-    b.append(box('grow',el('strong','',r.title),el('div','sub summary',r.preview||'Working…'),el('div','sub',stamp(r.started)+' · '+r.cause)),pill(r.status));list.append(b);
+    b.append(box('grow',el('strong','',r.title),el('div','sub summary',r.preview||(r.status==='queued'?'Waiting to start…':'Working…')),el('div','sub',stamp(r.started||r.scheduled)+' · '+r.cause)),pill(r.status));list.append(b);
   }
   if(!list.children.length)list.append(empty('No runs here yet','Results appear after a scheduled or manual run.'));
   if(tab==='inbox'){seen=state.runs[0]?.id||0;sessionStorage.setItem('seen',seen);$('count').textContent='';}
@@ -143,10 +176,10 @@ click('clearRuns',async()=>{if(confirm('Delete all finished results and errors?'
 function notices(){
   const enabled='Notification' in window&&Notification.permission==='granted'&&localStorage.getItem('alerts')==='on';
   $('notify').textContent=enabled?'Disable notifications':'Enable notifications';
-  const unread=state.runs.filter(r=>r.id>seen&&!['quiet','running'].includes(r.status)).length;
+  const unread=state.runs.filter(r=>r.id>seen&&!['quiet','running','queued','cancelled'].includes(r.status)).length;
   $('count').textContent=unread&&tab!=='inbox'?unread:'';
   if(enabled&&lastRuns)for(const r of state.runs){
-    if((!lastRuns.has(r.id)||lastRuns.get(r.id)==='running')&&['ok','error'].includes(r.status)){
+    if((!lastRuns.has(r.id)||['running','queued'].includes(lastRuns.get(r.id)))&&['ok','error'].includes(r.status)){
       try{new Notification('AfterQuota · '+statuses[r.status],{body:r.title,tag:'afterquota-'+r.id});}catch{}
     }
   }
@@ -191,14 +224,19 @@ function fields(){
   for(const [name,on] of [['day',m==='monthly'],['date',m==='once'],['time',m!=='interval'],['minutes',m==='interval']]){
     $(name+'Group').hidden=!on;$(name).required=on;$(name).disabled=!on;
   }
+  $('unitGroup').hidden=m!=='interval';
+  $('minutes').max=$('unit').value==='seconds'?31536000:525600;
+  $('speedHint').hidden=m!=='interval';
   $('editHint').textContent=(editing?'Saving recalculates the next run. Changes reset feed tracking. ':'')+
     (k==='feed'?'First run includes existing matches. Later runs report new items.':'Results appear in Inbox.');
 }
-$('kind').onchange=$('mode').onchange=fields;
+$('kind').onchange=$('mode').onchange=$('unit').onchange=fields;
 function edit(job=null,preset={}){
   editing=job?.id??null;const s=job?.spec||preset;
   $('editTitle').textContent=job?'Edit task':'New task';
   for(const [k,v] of Object.entries({title:'',prompt:'',kind:'reminder',mode:'daily',url:'',model:models[0]||'qwen3:4b',day:1,minutes:60,time:'09:00',date:''}))$(k).value=s[k]??v;
+  $('unit').value=s.seconds?'seconds':'minutes';
+  if(s.seconds)$('minutes').value=s.seconds;
   $('tz').value=s.tz||localZone;if(!$('tz').value)$('tz').value='UTC';
   $('enabled').checked=!job||job.state==='active';$('taskMemory').checked=!!s.memory;
   all('#days input').forEach((b,i)=>b.checked=(s.days||[0,1,2,3,4]).includes(i));
@@ -213,13 +251,13 @@ const templates={
 for(const b of all('[data-template]'))b.onclick=()=>edit(null,templates[b.dataset.template]);
 function taskSpec(){
   const spec=Object.fromEntries(['title','prompt','kind','mode','time','date','tz','model','url'].map(k=>[k,$(k).value]));
-  spec.days=all('#days input:checked').map(b=>Number(b.value));spec.minutes=Number($('minutes').value);spec.memory=$('taskMemory').checked;
+  spec.days=all('#days input:checked').map(b=>Number(b.value));spec[$('unit').value]=Number($('minutes').value);spec.memory=$('taskMemory').checked;
   spec.day=Number($('day').value);return spec;
 }
 $('editForm').oninput=()=>{$('projected').textContent='';};
 click('project',async()=>{
   const spec=taskSpec(),result=await api('schedule-preview',{spec});
-  if(JSON.stringify(spec)===JSON.stringify(taskSpec()))$('projected').textContent=result.tz+' · '+result.times.map(x=>x.slice(0,16).replace('T',' ')).join(' · ');
+  if(JSON.stringify(spec)===JSON.stringify(taskSpec()))$('projected').textContent=result.tz+' · '+result.times.map(x=>x.slice(0,19).replace('T',' ')).join(' · ');
 });
 $('editForm').onsubmit=handle(async()=>{
   await api('save',{spec:taskSpec(),id:editing,enabled:$('enabled').checked});
