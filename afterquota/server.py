@@ -107,6 +107,10 @@ class Service:
         if route=="save":
             job = ident(p["id"]) if p.get("id") is not None else None
             return {"id":db.save(p.get("spec"),p.get("enabled") is True,job)}
+        if route=="signal":
+            tickets = db.emit(p.get("topic"))
+            self.engine.wake.set()
+            return tickets
         if route=="run-active":
             jobs = p.get("jobs")
             if not isinstance(jobs,list):
