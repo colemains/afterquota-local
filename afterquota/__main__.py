@@ -11,7 +11,7 @@ import webbrowser
 import zipfile
 from pathlib import Path
 
-from . import __version__, model, transfer
+from . import __version__, model, transfer, tools
 from .engine import Engine, ownership, references
 from .server import Dashboard, Service
 from .store import Store
@@ -63,7 +63,7 @@ def main():
     sub = parser.add_subparsers(dest="cmd")
     imp = sub.add_parser("import",help="Inspect a local export. Use --save to add all supported entries.")
     imp.add_argument("file",type=Path)
-    for flag in ("--save","--replies","--apply-profile"):
+    for flag in ("--save","--replies","--apply-profile","--apply-folders"):
         imp.add_argument(flag,action="store_true")
     sub.add_parser("export").add_argument("file",type=Path)
     comp = sub.add_parser("compile",help="Write an Ollama Modelfile from a reviewed package")
@@ -76,6 +76,7 @@ def main():
     ask.add_argument("--model")
     sub.add_parser("status")
     sub.add_parser("models")
+    tools.arguments(sub)
     args = parser.parse_args()
     if not 0<=args.port<=65535:
         parser.error("Invalid port.")
@@ -101,11 +102,20 @@ def main():
         print(f"Created a private Modelfile with {len(docs)} pinned documents. Base weights are separate.")
         return
     store = Store(args.home.expanduser().resolve())
-    if args.cmd=="import":
+    if args.cmd=="mcp":
+        if args.config:
+            print(json.dumps(tools.config(store),indent=2))
+        else:
+            tools.serve(store)
+    elif args.cmd=="tick":
+        print(json.dumps({"run_ids":Engine(store,args.workers).tick()}))
+    elif args.cmd=="tasks":
+        print(json.dumps(tools.tasks(store,args)))
+    elif args.cmd=="import":
         b = transfer.parse(args.file,args.file.name,args.replies)
         print(f"Found {len(b['documents'])} documents, {len(b['tasks'])} schedules, profile: {bool(b['profile'])}, skipped chats: {b['skipped']}.")
         if args.save:
-            print("Added (tasks paused):",store.restore(b,args.apply_profile))
+            print("Added (tasks paused):",store.restore(b,args.apply_profile,args.apply_folders))
         else:
             print("Preview only. Use the dashboard for selection or --save for all entries.")
     elif args.cmd=="export":
@@ -122,7 +132,7 @@ def main():
         print("\n\n".join(refs) or "No local matches.")
     elif args.cmd=="status":
         s = store.snapshot()
-        print(json.dumps(dict(active=sum(j["state"]=="active" for j in s["jobs"]),tasks=len(s["jobs"]),
+        print(json.dumps(dict(store.health(),
                               documents=s["documents"],successful_runs_retained=s["completed"])))
     elif args.cmd=="models":
         print("\n".join(model.installed()) or "No local models detected.")

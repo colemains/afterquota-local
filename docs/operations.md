@@ -4,7 +4,7 @@
 
 Each schedule is one normalized record. An immediate SQLite transaction creates a run and advances the timer together. The worker pool defaults to two workers and accepts 1–16 with `--workers`. A partial unique index prevents overlapping runs of one job. Local model requests share a single inference lock to reduce memory pressure. Other jobs can continue when a worker is available. If all workers are busy, a manual request asks you to retry. Due timers wait.
 
-- Choose once, daily, selected weekdays, or every 1–525,600 minutes. Weekday 0 is Monday. Calendar schedules use IANA zones. Install time zone data with `python -m pip install tzdata` if a zone is missing. UTC is always available.
+- Choose once, daily, selected weekdays, monthly, or every 1–525,600 minutes. Weekday 0 is Monday. Day 31 of a monthly task means the last day of the month. Calendar schedules use IANA zones. Install time zone data with `python -m pip install tzdata` if a zone is missing. UTC is always available.
 - Spring gaps move to the first valid minute that day. Fall repeats use the first occurrence. The list shows next runs in the browser's zone.
 - Timers are checked roughly twice per second. After downtime, an overdue job runs once and skips old repetitions. Intervals retain their phase. Resuming or saving recalculates from now. Running manually preserves the scheduled timer.
 - A crash after a claim leaves the run marked interrupted at the next start. Inspect it before running again. Errors stay visible. Repeating tasks try again at the next scheduled time. One-time tasks finish after the scheduled attempt. There is no guarantee of exactly-once external delivery.
@@ -31,7 +31,37 @@ python -m afterquota status
 python -m afterquota export private.aqlocal.json
 ```
 
-The first import command reports counts only. The second saves all supported entries. Add `--replies` for visible assistant replies or `--apply-profile` to apply instructions from a trusted AfterQuota package. Export and compile refuse to overwrite an existing path. The documented package format is illustrated in [the example](../examples/start.aqlocal.json). Only pin content you would be comfortable copying into a permanent system prompt.
+The first import command reports counts only. The second saves all supported entries. Add `--replies` for visible assistant replies or `--apply-folders` to restore folder labels. Use `--apply-profile` to apply instructions from a trusted AfterQuota package. Export and compile refuse to overwrite an existing path. The documented package format is illustrated in [the example](../examples/start.aqlocal.json). Only pin content you would be comfortable copying into a permanent system prompt.
+
+## Chat folders
+
+Only imported ChatGPT, Claude and generic conversations and saved Ask chats are eligible. Notes and files remain searchable without automatic filing. **Save chat** records a snapshot of successful questions in the current Ask session. Including model replies is optional. Reimporting the same normalized title, origin and text skips the duplicate. An updated export with changed text creates a separate snapshot.
+
+The matcher compares up to 96 frequent terms drawn from the title and the first 6,000 characters of each chat. It drops common English terms and marked assistant replies, boosts title words and weights terms by their rarity among confirmed examples. It scores cosine similarity to the closest confirmed example per folder. A move requires two shared terms, a score of at least 0.42 and a lead of at least 0.12 over the next folder. These are heuristic cutoffs. The displayed percentage measures word similarity, with no probability guarantee. Short titles, other languages, synonyms and generic vocabulary can reduce accuracy.
+
+Only manual choices and confirmations count as examples. Correct a match by moving it. **Undo** keeps it unfiled even on later passes. **Allow matching** makes it eligible for the next manual pass. Auto-filing runs on new chats when the switch is on. Bulk filing leaves already placed chats alone. Removing a folder returns its chats to Unfiled. Deleting the document itself in Memory removes its label and search passages.
+
+A portable package can include the folder name for each selected chat. Choose to restore labels during import. Matching names merge, empty folders and auto-file settings stay behind, duplicate documents keep their existing choices and restored examples require confirmation. Keep the entire data directory to preserve every setting.
+
+## Startup on macOS or Linux
+
+Move the source to a permanent location. Test `python3 -m afterquota` there, then stop it. Use the same Python 3.11+ interpreter to preview a per-user launchd agent or systemd service. Check both paths. Use the second line only if you want to create the file. The helper refuses to overwrite an existing file.
+
+```sh
+python3 scripts/login_service.py
+python3 scripts/login_service.py --save
+```
+
+**macOS**. In a terminal under the same signed-in user, run these commands to start and check the agent.
+
+```sh
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/local.afterquota.scheduler.plist"
+launchctl print "gui/$(id -u)/local.afterquota.scheduler"
+```
+
+To stop, run `launchctl bootout "gui/$(id -u)/local.afterquota.scheduler"` and remove only the generated plist to disable future launches. An agent depends on the login session. Avoid operating-system protected folders that prevent the agent from reading source files.
+
+**Linux**. The helper writes the unit to the path below. Skip manual creation if you used the helper. Then run the activation commands after the unit example.
 
 ## Linux user service
 

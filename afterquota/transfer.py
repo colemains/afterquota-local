@@ -4,6 +4,7 @@ import json
 import re
 import zipfile
 from pathlib import Path
+from . import folders
 from .schedule import normalize, string
 
 FORMAT = "afterquota-local/v1"
@@ -14,6 +15,13 @@ SHARD = re.compile(r"(?:.*/)?(?:conversations?|chats)(?:[-_ .]?\d+)?\.json$", re
 def document(title, body, origin):
     return dict(title=string(title, 300, "Title"), body=string(body, 12000000, "Document"),
                 origin=string(origin, 80, "Source"))
+
+
+def packaged_document(raw):
+    d = document(raw.get("title"),raw.get("body"),raw.get("origin"))
+    if "folder" in raw and d["origin"] in folders.ORIGINS:
+        d["folder"] = folders.name_key(raw["folder"])[0]
+    return d
 
 
 def extract(parts):
@@ -85,7 +93,7 @@ def decode(data, replies, archive=False):
         docs, tasks = obj.get("documents", []), obj.get("tasks", [])
         if not isinstance(docs, list) or not isinstance(tasks, list) or any(not isinstance(d, dict) for d in docs):
             raise ValueError("Invalid package.")
-        return dict(documents=[document(d.get("title"), d.get("body"), d.get("origin")) for d in docs],
+        return dict(documents=[packaged_document(d) for d in docs],
                     tasks=[normalize(t) for t in tasks],
                     profile=string(obj.get("profile", ""), 4000, "Instructions", True), skipped=0)
     chats = obj.get("conversations", [obj]) if isinstance(obj, dict) else obj
@@ -130,12 +138,20 @@ def parse(data, filename, replies=False):
     return result
 
 
-def export(store, documents=True, tasks=True, profile=True):
+def export(store, documents=True, tasks=True, profile=True, include_folders=True):
     with store.db() as db:
         db.execute("BEGIN")
         result = {"format": FORMAT, "profile": store.profile(db) if profile else "",
                   "tasks": [json.loads(r[0]) for r in db.execute("SELECT spec FROM jobs ORDER BY id")] if tasks else [],
-                  "documents": [dict(r) for r in db.execute("SELECT title,body,origin FROM docs ORDER BY id")] if documents else []}
+                  "documents": []}
+        if documents:
+            for r in db.execute("""SELECT d.title,d.body,d.origin,g.name folder FROM docs d
+                                   LEFT JOIN filing f ON f.doc=d.id LEFT JOIN folders g ON g.id=f.folder
+                                   ORDER BY d.id"""):
+                doc = dict(r)
+                if not include_folders or r["folder"] is None:
+                    del doc["folder"]
+                result["documents"].append(doc)
     if not any(result[k] for k in ("documents", "tasks", "profile")):
         raise ValueError("Nothing to export.")
     raw = json.dumps(result, ensure_ascii=False, indent=2).encode()

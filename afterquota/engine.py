@@ -70,6 +70,7 @@ class Engine:
         self.pending = {}
         self.gate = threading.Lock()
         self.stop = threading.Event()
+        self.wake = threading.Event()
         self.thread = threading.Thread(target=self.loop,daemon=True)
         self.beat = 0
 
@@ -79,8 +80,10 @@ class Engine:
 
     def close(self):
         self.stop.set()
+        self.wake.set()
         if self.thread.is_alive():
             self.thread.join()
+            self.store.pulse(0)
         self.pool.shutdown(wait=True)
 
     def run_one(self,ticket):
@@ -109,16 +112,44 @@ class Engine:
                 return
             ticket = self.store.claim(job,now,skip_model="ollama" in self.pending.values())
             if ticket:
-                self.pending[self.pool.submit(self.run_one,ticket)] = ticket[2]["kind"]
+                work = self.pool.submit(self.run_one,ticket)
+                self.pending[work] = ticket[2]["kind"]
+                work.add_done_callback(lambda _: self.wake.set())
                 return ticket[0]
 
+    def tick(self):
+        """Drain one snapshot of due timers while holding the workspace lock."""
+        with ownership(self.store.home):
+            self.store.recover()
+            cutoff = int(time.time())
+            run_ids = []
+            try:
+                while True:
+                    self.wake.clear()
+                    rid = self.dispatch(now=cutoff)
+                    if rid:
+                        run_ids.append(rid)
+                    elif self.pending:
+                        self.wake.wait(0.5)
+                    else:
+                        break
+                self.store.pulse(int(time.time()))
+                return run_ids
+            finally:
+                self.close()
+
     def loop(self):
+        pulse = 0
         while not self.stop.is_set():
+            self.wake.clear()
             try:
                 for _ in range(self.workers):
                     if not self.dispatch():
                         break
                 self.beat = int(time.time())
+                if not 0 <= self.beat - pulse < 10:
+                    self.store.pulse(self.beat)
+                    pulse = self.beat
             except Exception as exc:
                 logging.error("Tick failed (%s). Retrying.",type(exc).__name__)
-            self.stop.wait(0.5)
+            self.wake.wait(0.5)

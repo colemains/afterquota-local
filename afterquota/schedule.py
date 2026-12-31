@@ -1,3 +1,4 @@
+import calendar
 import re
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -47,7 +48,7 @@ def normalize(raw):
     if not isinstance(raw, dict):
         raise ValueError("Expected a task specification.")
     kind, mode = raw.get("kind"), raw.get("mode")
-    if kind not in ("search", "reminder", "feed", "ollama") or mode not in ("daily", "weekly", "once", "interval"):
+    if kind not in ("search", "reminder", "feed", "ollama") or mode not in ("daily", "weekly", "monthly", "once", "interval"):
         raise ValueError("Choose a valid action and frequency.")
     spec = dict(kind=kind, mode=mode, title=string(raw.get("title"), 120, "Name"),
                 prompt=string(raw.get("prompt", ""), 8000, "Task text", kind == "feed"),
@@ -63,6 +64,11 @@ def normalize(raw):
         if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", clock):
             raise ValueError("Enter a time as HH:MM.")
         spec["time"] = clock
+        if mode == "monthly":
+            day = raw.get("day")
+            if type(day) is not int or not 1 <= day <= 31:
+                raise ValueError("Choose a day from 1 to 31.")
+            spec["day"] = day
         if mode == "weekly":
             days = raw.get("days")
             if not isinstance(days, list) or not days or any(type(d) is not int or not 0 <= d <= 6 for d in days):
@@ -90,9 +96,11 @@ def next_due(spec, after, anchor=None):
     today = datetime.fromtimestamp(after, tz).date()
     clock = time.fromisoformat(spec["time"])
     days = ([date.fromisoformat(spec["date"])] if spec["mode"] == "once"
-            else [today + timedelta(days=n) for n in range(15)])
+            else [today + timedelta(days=n) for n in range(63 if spec["mode"] == "monthly" else 15)])
     for day in days:
         if day < today or ("days" in spec and day.weekday() not in spec["days"]):
+            continue
+        if spec["mode"] == "monthly" and day.day != min(spec["day"], calendar.monthrange(day.year,day.month)[1]):
             continue
         wall = datetime.combine(day, clock)
         while wall.date() == day:

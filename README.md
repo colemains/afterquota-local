@@ -1,18 +1,24 @@
 # AfterQuota Local
 
-Run your sixth scheduled task on a computer you control. Bring selected conversations and notes with you when you change models.
+**Run your sixth scheduled task without another subscription.** Create and manage schedules on a computer you control. Organize saved chats across providers and take your work with you when you switch models.
+
+[Download the source ZIP](https://github.com/colemains/afterquota-local/archive/refs/heads/main.zip) · [Scheduler tools](docs/scheduling.md) · [Feature comparison](docs/capabilities.md) · [Test results](https://github.com/colemains/afterquota-local/actions/workflows/checks.yml)
+
+This independent MIT project builds free alternatives to workflows limited by AI subscription tiers. Scheduling comes first. [AfterQuota](https://github.com/colemains/afterquota) is a separate project for resuming interrupted conversations when a provider becomes available again. Neither project requires the other.
 
 AfterQuota Local is a single-user Python app with a browser dashboard, a SQLite job queue and an optional Ollama connection. It works independently of hosted subscriptions. You can leave your existing cloud schedules in place.
 
 | What you want to do | What runs it |
 | --- | --- |
+| Create schedules from other tools | Command-line JSON batches or an MCP client with stdio support |
+| Organize similar chats | Your folders and a local word matcher trained only by your choices |
 | Set a reminder or schedule a document search | Local timer and SQLite full-text search |
 | Watch a release feed and report new entries | Direct HTTPS request to one RSS or Atom feed |
 | Ask questions about notes or generate a recurring briefing | An installed Ollama model with optional retrieved passages |
 | Move work to another computer | Reviewed JSON package of documents, task definitions and instructions |
 | Use selected reference notes outside the app | Named Ollama model profile or downloadable Modelfile |
 
-The scheduler has no subscription-based task count. Jobs share a configurable worker pool. Your hardware, available storage and uptime determine throughput. There is no hosted account login, paid API integration, session reuse or subscription change.
+**There is no fixed limit on enabled schedules.** Two tasks can run simultaneously by default. Configure 1–16 workers. Other due tasks wait in the queue. Local model generation is serialized. Your hardware, available storage and uptime determine throughput. There is no hosted account login, paid API integration, session reuse or subscription change.
 
 ## Try it in two minutes
 
@@ -34,6 +40,25 @@ The dashboard opens at **http://127.0.0.1:8765/**. Open that address directly if
 4. Pause or delete the test task. Add tasks as needed. Each has a separate schedule and result history.
 
 For a temporary workspace preloaded with seven sample tasks, stop the normal server and run `python -m afterquota --demo`. On Windows use `py -3` in place of `python` if needed. On macOS and Linux use `python3`. Demo data disappears on exit. A model you explicitly create in Ollama and any downloaded files persist.
+
+## Create schedules from any of three entry points
+
+| Entry point | How to start |
+| --- | --- |
+| Dashboard | Choose **New task** or **Duplicate**. Select once, interval, daily, weekdays or monthly. Use **Preview next runs** to check your time zone. |
+| Terminal or script | Run `python -m afterquota tasks preview examples/schedules.json` and then `python -m afterquota tasks add examples/schedules.json` to create seven active local tasks. |
+| Compatible AI client | Run `python -m afterquota mcp --config` and add the printed entry to a local stdio MCP client. Ask it to preview and create a reminder. |
+
+Keep a scheduler running separately from your AI client. Run `python -m afterquota status` to check the queue. The [scheduling guide](docs/scheduling.md) covers batch creation, retries, a headless timer, history, privacy and client setup.
+
+## Organize a chat collection
+
+1. Use **Transfer** to preview and import [five synthetic conversations](examples/folders.json). Choose **Select all** and **Import selected**. You can also choose **Save chat** in **Ask** to save a conversation locally.
+2. Open **Chat folders** and create two folders named **Space** and **Baking**. Move *Saturn telescope alignment* into Space and *Bread baking* into Baking.
+3. Choose **Organize existing chats**. Two similar chats should be filed. *Train tickets* should stay in **Unfiled**. Open **Auto-filed** to see the closest example for each match. Use **Confirm** to teach the matcher, **Undo** to keep a chat unfiled or choose another folder to correct it.
+4. Turn on **Automatically file new imports and saved chats** to apply the same process each time you add chats. This setting starts off. Run the manual organizer again after adding new examples to revisit uncertain chats.
+
+The matcher runs locally without a model. It uses words in the title and your messages. Reworded topics may be missed. These folders organize saved copies on this machine. They do not change the sidebar in a hosted app or restrict what local search can retrieve. [How matching works](docs/operations.md#chat-folders).
 
 ## Move a workspace
 
@@ -82,7 +107,7 @@ The default is two workers. Example with four workers and no automatic browser l
 python -m afterquota --workers 4 --no-open
 ```
 
-On Windows, the optional PowerShell script `./scripts/start-at-login.ps1` creates one minimized shortcut for the current user. Run it only after placing the folder in a permanent location. Run `./scripts/start-at-login.ps1 -Remove` to remove the shortcut. This does not start a machine that is off or asleep. For an always-on Linux host see the [operations guide](docs/operations.md).
+On Windows, the optional PowerShell script `./scripts/start-at-login.ps1` creates one minimized shortcut for the current user. Run it only after placing the folder in a permanent location. Run `./scripts/start-at-login.ps1 -Remove` to remove the shortcut. This does not start a machine that is off or asleep. For macOS and Linux, preview a startup service with `python3 scripts/login_service.py`. See the [operations guide](docs/operations.md) to install, verify or remove it.
 
 ## Verify the software
 
@@ -90,6 +115,6 @@ On Windows, the optional PowerShell script `./scripts/start-at-login.ps1` create
 python -m unittest discover -s tests -v
 ```
 
-The offline suite covers 50 active tasks with four workers, competing claims, daylight saving changes, restarts, import selection, archive parsing, model contracts via a loopback fixture and the dashboard HTTP API. It needs no account or model. Browser and live model checks are separate. See [operations and limitations](docs/operations.md) and [security and privacy](SECURITY.md).
+The offline suite covers 250 schedules due together with four workers, competing claims, daylight saving changes, restarts, real CLI and MCP subprocesses, chat filing and correction, import selection, archive parsing, simulated model responses and the dashboard HTTP API. It needs no account or model. Browser and live model checks are separate. See [operations and limitations](docs/operations.md) and [security and privacy](SECURITY.md).
 
 [MIT license](LICENSE) for the code. Model licenses and ownership of imported material remain separate. This independent project is unaffiliated with OpenAI, Anthropic or Ollama.
